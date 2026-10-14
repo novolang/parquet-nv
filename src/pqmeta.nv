@@ -43,6 +43,7 @@
 // implementation that reads real files does.
 
 use arrowbuf
+use pqencode
 
 // What a column chunk's pages are compressed with.
 pub enum PqCodec

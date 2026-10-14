@@ -48,6 +48,12 @@
 use arrowtype
 use arrowcol
 use arrowbuf
+use pqtype
+use pqfault
+use pqlevel
+use pqmeta
+use pqcomp
+use pqwrite
 
 // The Arrow type a Parquet column decodes to.
 //

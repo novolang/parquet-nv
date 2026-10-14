@@ -51,6 +51,10 @@
 // error.
 
 use arrowbuf
+use pqcomp
+use pqlevel
+use pqmeta
+use pqpage
 
 // Why the reader wants a range.
 //

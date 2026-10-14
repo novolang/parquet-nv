@@ -38,6 +38,8 @@
 // too far.
 
 use arrowbuf
+use pqfault
+use pqtype
 
 // How a page's values are encoded.
 pub enum PqEncoding

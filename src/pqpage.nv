@@ -42,6 +42,8 @@
 // than at the fourth field.
 
 use arrowbuf
+use pqencode
+use pqmeta
 
 // Which kind of page a header describes.
 pub enum PqPageKind

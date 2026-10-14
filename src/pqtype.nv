@@ -35,6 +35,8 @@
 // wrong is how a nested column decodes into values at the wrong depth,
 // which looks like data rather than an error.
 
+use pqfault
+
 // What a page actually stores.
 pub enum PqPhysical
     PqBoolean

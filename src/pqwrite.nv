@@ -52,6 +52,9 @@
 // is the arithmetic that says whether it would have paid.
 
 use arrowbuf
+use pqcomp
+use pqmeta
+use pqtype
 
 // A caller's scratch buffer for building one page before its header is
 // known.

@@ -35,6 +35,7 @@
 // them.  The two spellings are separate functions here for that reason.
 
 use arrowbuf
+use pqfault
 
 // Which thrift wire type a field carries.
 pub enum PqThriftType

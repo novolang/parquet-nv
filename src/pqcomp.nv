@@ -46,7 +46,10 @@
 // destination cursor, so the budget is the buffer the caller already
 // sized, and `PqPageTooLarge` is answered before anything is read.
 
+use arrowbuf
 use flate
+use pqfault
+use pqmeta
 use zstddec
 use zstdenc
 

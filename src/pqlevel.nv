@@ -45,6 +45,8 @@
 //     by.
 
 use arrowbuf
+use pqfault
+use pqtype
 
 // The two level streams of one page, as spans into the page's own
 // decompressed bytes.
