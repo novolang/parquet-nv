@@ -1,6 +1,6 @@
 [package]
 name        = "parquet-nv"
-version     = "0.0.3"
+version     = "0.0.4"
 description = "The Apache Parquet file format over arrow-nv: the footer and its thrift-compact subset, row groups, column chunks, pages with every encoding, definition and repetition levels for nested data, statistics, and page compression through the published codecs.  The reader ASKS for byte ranges and the host answers them, so a projection never reads the columns it did not name.  Interface only — every body is a todo()."
 license     = "Apache-2.0"
 
@@ -29,7 +29,7 @@ category    = "science"
 tags        = ["parquet", "columnar", "thrift", "row-group", "dictionary-encoding", "statistics", "arrow", "sans-io"]
 repository  = "https://github.com/novolang/parquet-nv"
 maintainers = ["novo-lang"]
-novo        = ">= 0.8.9"
+novo        = ">= 0.21.1"
 
 # A library: no `main`, so `novo pkg build` type-checks and
 # effect-checks every module under `src/` and writes no binary.

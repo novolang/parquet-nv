@@ -44,6 +44,8 @@
 use arrowbuf
 use pqencode
 use pqmeta
+use pqfault
+use pqtype
 
 // Which kind of page a header describes.
 pub enum PqPageKind

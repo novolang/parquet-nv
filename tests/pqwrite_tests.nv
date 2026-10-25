@@ -21,6 +21,10 @@ use std.test
 use std.list
 use pqwrite
 use arrowbuf
+use pqcomp
+use pqencode
+use pqmeta
+use pqtype
 
 // One flat leaf of the schema below.
 fn flat_column(name: Str, physical: PqPhysical, max_definition: Int) -> PqColumn
@@ -156,7 +160,7 @@ fn test_a_footer_bound_grows_with_the_row_groups() [io]
 fn test_the_prologue_is_the_four_bytes_par1() [io]
     var dst = room(8)
 
-    match pqwrite.write_prologue(unstarted(), dst)
+    match pqwrite.write_prologue(unstarted(), var dst)
         Err(_) => test.assert(false)
         Ok(p)  =>
             test.assert_eq(p.1, 4)
@@ -178,8 +182,8 @@ fn test_a_dictionary_page_moves_the_offset_by_what_it_wrote() [io]
     var dst = room(4096)
     let values = [bytes.from_str("north"), bytes.from_str("south")]
 
-    match pqwrite.write_dictionary_page(writer_at(4, []), label(), values, no_pages(), scratch,
-                                        dst)
+    match pqwrite.write_dictionary_page(writer_at(4, []), label(), values, no_pages(), var scratch,
+                                        var dst)
         Err(_) => test.assert(false)
         Ok(p)  =>
             test.assert(p.1 > 0)
@@ -191,7 +195,7 @@ fn test_each_kind_of_data_page_moves_the_offset_by_what_it_wrote() [io]
     var s1 = room(4096)
     var d1 = room(4096)
     match pqwrite.write_int_page(writer_at(4, []), qty(), [1, 2, 3], [0, 0, 0], [0, 0, 0],
-                                 no_pages(), s1, d1)
+                                 no_pages(), var s1, var d1)
         Ok(p)  => test.assert_eq(p.0.written, 4 + p.1)
         Err(_) => test.assert(false)
 
@@ -199,7 +203,7 @@ fn test_each_kind_of_data_page_moves_the_offset_by_what_it_wrote() [io]
     var s2 = room(4096)
     var d2 = room(4096)
     match pqwrite.write_float_page(writer_at(4, []), price(), [1.5], [1, 0], [0, 0], no_pages(),
-                                   s2, d2)
+                                   var s2, var d2)
         Ok(p)  => test.assert_eq(p.0.written, 4 + p.1)
         Err(_) => test.assert(false)
 
@@ -207,7 +211,7 @@ fn test_each_kind_of_data_page_moves_the_offset_by_what_it_wrote() [io]
     var s3 = room(4096)
     var d3 = room(4096)
     match pqwrite.write_bool_page(writer_at(4, []), flag(), [true, false, true], [0, 0, 0],
-                                  [0, 0, 0], no_pages(), s3, d3)
+                                  [0, 0, 0], no_pages(), var s3, var d3)
         Ok(p)  => test.assert_eq(p.0.written, 4 + p.1)
         Err(_) => test.assert(false)
 
@@ -215,7 +219,7 @@ fn test_each_kind_of_data_page_moves_the_offset_by_what_it_wrote() [io]
     var s4 = room(4096)
     var d4 = room(4096)
     match pqwrite.write_bytes_page(writer_at(4, []), label(), [bytes.from_str("north")], [1, 0],
-                                   [0, 0], no_pages(), s4, d4)
+                                   [0, 0], no_pages(), var s4, var d4)
         Ok(p)  => test.assert_eq(p.0.written, 4 + p.1)
         Err(_) => test.assert(false)
 
@@ -223,7 +227,7 @@ fn test_each_kind_of_data_page_moves_the_offset_by_what_it_wrote() [io]
     var s5 = room(4096)
     var d5 = room(4096)
     match pqwrite.write_index_page(writer_at(4, []), label(), [0, 1, 0], 2, [1, 1, 1], [0, 0, 0],
-                                   no_pages(), s5, d5)
+                                   no_pages(), var s5, var d5)
         Ok(p)  => test.assert_eq(p.0.written, 4 + p.1)
         Err(_) => test.assert(false)
 
@@ -233,7 +237,7 @@ fn test_a_page_whose_values_do_not_match_its_levels_is_refused() [io]
     var s1 = room(4096)
     var d1 = room(4096)
     match pqwrite.write_float_page(writer_at(4, []), price(), [1.5], [1, 1], [0, 0], no_pages(),
-                                   s1, d1)
+                                   var s1, var d1)
         Ok(_)  => test.assert(false)
         Err(_) => test.assert(true)
 
@@ -241,7 +245,7 @@ fn test_a_page_whose_values_do_not_match_its_levels_is_refused() [io]
     var s2 = room(4096)
     var d2 = room(4096)
     match pqwrite.write_index_page(writer_at(4, []), label(), [0, 5], 2, [1, 1], [0, 0],
-                                   no_pages(), s2, d2)
+                                   no_pages(), var s2, var d2)
         Ok(_)  => test.assert(false)
         Err(_) => test.assert(true)
 
@@ -262,7 +266,7 @@ fn test_a_row_group_missing_a_column_is_refused() [io]
 fn test_finish_ends_the_file_with_the_footer_and_par1() [io]
     var dst = room(4096)
 
-    match pqwrite.finish(writer_at(4, []), dst)
+    match pqwrite.finish(writer_at(4, []), var dst)
         Err(_) => test.assert(false)
         Ok(p)  =>
             test.assert(p.1 > 8)

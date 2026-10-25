@@ -367,7 +367,7 @@ fn test_a_data_page_is_copied_into_the_callers_cursor_with_its_levels_located() 
     var dst = room(128)
 
     match pqread.read_page(one_page_chunk(), 1000, h, d, qty_chunk(0 - 1, 99), qty_column(), [],
-                           a_config(), dst)
+                           a_config(), var dst)
         Err(_) => test.assert(false)
         Ok(p)  =>
             test.case("eighty bytes written")
@@ -388,7 +388,7 @@ fn test_a_dictionary_is_decoded_once_into_the_callers_cursor_as_spans() [io]
                    + str.repeat("00", 40))
     var dst = room(64)
 
-    match pqread.dictionary_of(body, 1000, qty_chunk(1000, 53), qty_column(), [], a_config(), dst)
+    match pqread.dictionary_of(body, 1000, qty_chunk(1000, 53), qty_column(), [], a_config(), var dst)
         Err(_) => test.assert(false)
         Ok(ss) =>
             test.assert(list.len(ss) == 5)

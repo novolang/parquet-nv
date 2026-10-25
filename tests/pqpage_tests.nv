@@ -18,6 +18,9 @@ use std.test
 use std.list
 use pqpage
 use arrowbuf
+use pqencode
+use pqmeta
+use pqtype
 
 // The bytes a hex string spells.
 fn hex(text: Str) -> Bytes
@@ -185,7 +188,7 @@ fn test_each_page_kind_has_its_own_name() [io]
 fn test_a_written_v1_header_reads_back_and_fits_its_bound() [io]
     var dst = room(64)
 
-    match pqpage.write_data_page_v1_header(v1_fields(), 60, 100, dst)
+    match pqpage.write_data_page_v1_header(v1_fields(), 60, 100, var dst)
         Err(_) => test.assert(false)
         Ok(n)  =>
             test.assert(n <= pqpage.header_bound(PqDataPageV1, false))
@@ -199,7 +202,7 @@ fn test_a_written_v1_header_reads_back_and_fits_its_bound() [io]
 fn test_a_written_v2_header_carries_its_level_lengths() [io]
     var dst = room(64)
 
-    match pqpage.write_data_page_v2_header(v2_fields(), 100, 200, dst)
+    match pqpage.write_data_page_v2_header(v2_fields(), 100, 200, var dst)
         Err(_) => test.assert(false)
         Ok(n)  =>
             test.assert(n <= pqpage.header_bound(PqDataPageV2, false))
@@ -218,7 +221,7 @@ fn test_a_written_dictionary_header_counts_its_entries() [io]
     var dst = room(64)
     let entries = PqDictionaryHeader { num_values: 5, encoding: PqPlain, is_sorted: false }
 
-    match pqpage.write_dictionary_header(entries, 40, 40, dst)
+    match pqpage.write_dictionary_header(entries, 40, 40, var dst)
         Err(_) => test.assert(false)
         Ok(n)  =>
             test.assert(n <= pqpage.header_bound(PqDictionaryPage, false))

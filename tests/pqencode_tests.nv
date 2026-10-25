@@ -20,6 +20,7 @@ use std.test
 use std.list
 use pqencode
 use arrowbuf
+use pqtype
 
 // The bytes a hex string spells.
 fn hex(text: Str) -> Bytes
@@ -259,11 +260,11 @@ fn test_byte_stream_split_is_a_transpose_back_to_plain() [io]
     let page = hex("0000" + "0000" + "c000" + "3f40")
     var dst = room(8)
 
-    match pqencode.byte_stream_split_into(page, whole(page), 4, 2, dst)
+    match pqencode.byte_stream_split_into(page, whole(page), 4, 2, var dst)
         Err(_) => test.assert(false)
         Ok(n)  =>
             test.assert_eq(n, 8)
-            test.assert_eq(landed(dst, 8), "0000c03f00000040")
+            test.assert_eq(landed(var dst, 8), "0000c03f00000040")
 
 // ── Writing ─────────────────────────────────────────────────────────
 
@@ -271,49 +272,49 @@ fn test_byte_stream_split_is_a_transpose_back_to_plain() [io]
 fn test_plain_writes_are_the_layouts_the_reader_reads() [io]
     test.case("two INT32 are eight little-endian bytes")
     var a = room(16)
-    match pqencode.plain_write_ints([7, 0 - 2], PqInt32, a)
+    match pqencode.plain_write_ints([7, 0 - 2], PqInt32, var a)
         Ok(n)  =>
             test.assert_eq(n, 8)
-            test.assert_eq(landed(a, 8), "07000000feffffff")
+            test.assert_eq(landed(var a, 8), "07000000feffffff")
         Err(_) => test.assert(false)
 
     test.case("a DOUBLE is eight bytes")
     var b = room(16)
-    match pqencode.plain_write_floats([1.5], PqDouble, b)
+    match pqencode.plain_write_floats([1.5], PqDouble, var b)
         Ok(n)  =>
             test.assert_eq(n, 8)
-            test.assert_eq(landed(b, 8), "000000000000f83f")
+            test.assert_eq(landed(var b, 8), "000000000000f83f")
         Err(_) => test.assert(false)
 
     test.case("three booleans are one byte, LSB first")
     var c = room(4)
-    match pqencode.plain_write_bools([true, false, true], c)
+    match pqencode.plain_write_bools([true, false, true], var c)
         Ok(n)  =>
             test.assert_eq(n, 1)
-            test.assert_eq(landed(c, 1), "05")
+            test.assert_eq(landed(var c, 1), "05")
         Err(_) => test.assert(false)
 
     test.case("a byte array is its four-byte length and then its bytes")
     var d = room(16)
-    match pqencode.plain_write_byte_arrays([bytes.from_str("hi")], d)
+    match pqencode.plain_write_byte_arrays([bytes.from_str("hi")], var d)
         Ok(n)  =>
             test.assert_eq(n, 6)
-            test.assert_eq(landed(d, 6), "020000006869")
+            test.assert_eq(landed(var d, 6), "020000006869")
         Err(_) => test.assert(false)
 
 @test
 fn test_the_two_hybrid_framings_are_written_as_they_are_read() [io]
     test.case("an index stream starts with its bit width")
     var a = room(32)
-    match pqencode.rle_write_indices([3, 3, 3, 3, 3], 2, a)
+    match pqencode.rle_write_indices([3, 3, 3, 3, 3], 2, var a)
         Ok(n)  =>
             test.assert(n > 1)
-            test.assert_eq(landed(a, 1), "02")
+            test.assert_eq(landed(var a, 1), "02")
         Err(_) => test.assert(false)
 
     test.case("a level stream starts with a four-byte length of what follows")
     var b = room(32)
-    match pqencode.rle_write_levels([1, 1, 0, 1, 1], 1, b)
+    match pqencode.rle_write_levels([1, 1, 0, 1, 1], 1, var b)
         Ok(n)  =>
             test.assert(n > 4)
             test.assert_eq(bytes.to_hex(bytes.slice(b.finish(), 1, 4)), "000000")

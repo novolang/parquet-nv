@@ -55,6 +55,7 @@ use arrowbuf
 use pqcomp
 use pqmeta
 use pqtype
+use pqfault
 
 // A caller's scratch buffer for building one page before its header is
 // known.

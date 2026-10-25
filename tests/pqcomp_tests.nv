@@ -15,6 +15,7 @@ use std.list
 use pqcomp
 use pqfault
 use arrowbuf
+use pqmeta
 
 // A configuration with a window the test chose, built rather than asked
 // for, so a test's first red names the call it is about.
@@ -84,7 +85,7 @@ fn test_an_uncompressed_page_is_copied_into_the_callers_cursor() [io]
     var dst = room(4)
 
     match pqcomp.decompress_into(src, arrowbuf.buffer(2, 4), PqUncompressed, 4,
-                                 nothing_supplied(), dst)
+                                 nothing_supplied(), var dst)
         Err(_) => test.assert(false)
         Ok(n)  =>
             test.assert_eq(n, 4)
@@ -96,7 +97,7 @@ fn test_a_declared_size_past_the_cursor_room_is_refused_before_reading() [io]
     var small = room(8)
 
     match pqcomp.decompress_into(src, arrowbuf.buffer(0, 4), PqZstd, 1000000,
-                                 nothing_supplied(), small)
+                                 nothing_supplied(), var small)
         Ok(_)  => test.assert(false)
         Err(f) =>
             match f
@@ -153,7 +154,7 @@ fn test_compressing_into_a_cursor_answers_the_bytes_written() [io]
     var dst = room(64)
 
     test.case("UNCOMPRESSED writes the span as it is")
-    match pqcomp.compress_into(src, 0, 16, PqUncompressed, dst)
+    match pqcomp.compress_into(src, 0, 16, PqUncompressed, var dst)
         Ok(n)  => test.assert_eq(n, 16)
         Err(_) => test.assert(false)
 

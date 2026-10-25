@@ -18,6 +18,12 @@ use pqarrow
 use arrowtype
 use arrowcol
 use arrowbuf
+use pqcomp
+use pqencode
+use pqlevel
+use pqmeta
+use pqtype
+use pqwrite
 
 // The bytes a hex string spells.
 fn hex(text: Str) -> Bytes
@@ -248,7 +254,7 @@ fn test_repetition_levels_become_an_offsets_buffer() [io]
                        max_repetition_level: 1 }
     var dst = room(256)
 
-    match pqarrow.levels_to_offsets(page, l, c, dst)
+    match pqarrow.levels_to_offsets(page, l, c, var dst)
         Err(_) => test.assert(false)
         Ok(p)  =>
             test.assert(p.0 > 0)
@@ -269,7 +275,7 @@ fn test_a_flat_array_has_no_repetition_stream_to_write() [io]
 fn test_a_chunk_decodes_into_an_arrow_array_in_the_callers_body() [io]
     var dst = room(512)
 
-    match pqarrow.chunk_to_array(qty_chunk_bytes(), 1000, qty_chunk(), qty(), [], a_config(), dst)
+    match pqarrow.chunk_to_array(qty_chunk_bytes(), 1000, qty_chunk(), qty(), [], a_config(), var dst)
         Err(_) => test.assert(false)
         Ok(p)  =>
             test.assert_eq(p.0.length, 10)
@@ -284,7 +290,7 @@ fn test_a_row_group_decodes_into_one_record_batch() [io]
     var dst = room(512)
 
     match pqarrow.row_group_to_batch(qty_chunk_bytes(), 1000, qty_footer([]), 0, ["qty"], [],
-                                     a_config(), dst)
+                                     a_config(), var dst)
         Err(_) => test.assert(false)
         Ok(p)  =>
             test.assert_eq(p.0.rows, 10)
@@ -307,8 +313,8 @@ fn test_an_arrow_array_is_written_as_a_chunk_and_a_batch_as_a_row_group() [io]
     var s1 = room(4096)
     var d1 = room(4096)
     let buf = PqPageBuf { raw_len: 0, packed_len: 0 }
-    match pqarrow.array_to_chunk(qty_writer(), bytes.zeros(24), three_ints(), qty(), 2, buf, s1,
-                                 d1)
+    match pqarrow.array_to_chunk(qty_writer(), bytes.zeros(24), three_ints(), qty(), 2, buf, var s1,
+                                 var d1)
         Ok(p)  => test.assert_eq(p.0.written, 4 + p.1)
         Err(_) => test.assert(false)
 
@@ -317,7 +323,7 @@ fn test_an_arrow_array_is_written_as_a_chunk_and_a_batch_as_a_row_group() [io]
     var d2 = room(4096)
     let s = arrowtype.schema([arrowtype.field("qty", ArrowInt64, false)])
     let b = arrowcol.batch(s, [three_ints()], 3)
-    match pqarrow.batch_to_row_group(qty_writer(), bytes.zeros(24), b, 2, buf, s2, d2)
+    match pqarrow.batch_to_row_group(qty_writer(), bytes.zeros(24), b, 2, buf, var s2, var d2)
         Ok(p)  => test.assert_eq(list.len(p.0.row_groups), 1)
         Err(_) => test.assert(false)
 

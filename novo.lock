@@ -4,8 +4,8 @@
 source = "registry"
 url = "https://registry.novo-lang.org"
 req = "^0.1.0"
-version = "0.1.0"
-hash = "e4b8767bfa68fff59579dee8602f713e6fce36c38d2e96775eca1c2d1bd8fd8a"
+version = "0.1.1"
+hash = "b9d738fd9ce07b72075993b45d7c6d8c2743c8b0b0be7761730469b55aaa63b1"
 
 [bitstream-nv]
 source = "registry"

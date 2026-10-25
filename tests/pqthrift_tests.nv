@@ -279,19 +279,19 @@ fn test_a_field_header_is_one_byte_when_the_delta_fits_a_nibble() [io]
     var dst = room(8)
 
     test.case("field 1 of type I32 is the single byte 15")
-    match pqthrift.write_field(fresh_writer(), 1, PqThriftI32, dst)
+    match pqthrift.write_field(fresh_writer(), 1, PqThriftI32, var dst)
         Err(_) => test.assert(false)
         Ok(p)  =>
             test.assert_eq(p.1, 1)
             test.assert_eq(p.0.last_field_id, 1)
-            test.assert_eq(landed(dst, 1), "15")
+            test.assert_eq(landed(var dst, 1), "15")
 
     test.case("a delta past fifteen is the type byte and a zigzag id: 05 c801")
     var far = room(8)
-    match pqthrift.write_field(fresh_writer(), 100, PqThriftI32, far)
+    match pqthrift.write_field(fresh_writer(), 100, PqThriftI32, var far)
         Ok(p)  =>
             test.assert_eq(p.1, 3)
-            test.assert_eq(landed(far, 3), "05c801")
+            test.assert_eq(landed(var far, 3), "05c801")
         Err(_) => test.assert(false)
 
 @test
@@ -299,11 +299,11 @@ fn test_the_stop_byte_is_a_zero_and_restores_the_parent_id() [io]
     var dst = room(4)
     let inside = PqThriftWriter { written: 6, last_field_id: 2, stack: [7] }
 
-    match pqthrift.write_stop(inside, dst)
+    match pqthrift.write_stop(inside, var dst)
         Err(_) => test.assert(false)
         Ok(p)  =>
             test.assert_eq(p.1, 1)
-            test.assert_eq(landed(dst, 1), "00")
+            test.assert_eq(landed(var dst, 1), "00")
             test.assert_eq(p.0.last_field_id, 7)
             test.assert_eq(list.len(p.0.stack), 0)
 
@@ -311,48 +311,48 @@ fn test_the_stop_byte_is_a_zero_and_restores_the_parent_id() [io]
 fn test_the_writers_mirror_the_readers_byte_for_byte() [io]
     test.case("300 as an unsigned varint is ac02")
     var a = room(4)
-    match pqthrift.write_varint(300, a)
+    match pqthrift.write_varint(300, var a)
         Ok(n)  =>
             test.assert_eq(n, 2)
-            test.assert_eq(landed(a, 2), "ac02")
+            test.assert_eq(landed(var a, 2), "ac02")
         Err(_) => test.assert(false)
 
     test.case("-1 as a zigzag varint is 01")
     var b = room(4)
-    match pqthrift.write_zigzag(0 - 1, b)
+    match pqthrift.write_zigzag(0 - 1, var b)
         Ok(n)  =>
             test.assert_eq(n, 1)
-            test.assert_eq(landed(b, 1), "01")
+            test.assert_eq(landed(var b, 1), "01")
         Err(_) => test.assert(false)
 
     test.case("a binary payload is its length and then its bytes")
     var c = room(8)
-    match pqthrift.write_binary(bytes.from_str("hours"), c)
+    match pqthrift.write_binary(bytes.from_str("hours"), var c)
         Ok(n)  =>
             test.assert_eq(n, 6)
-            test.assert_eq(landed(c, 6), "05686f757273")
+            test.assert_eq(landed(var c, 6), "05686f757273")
         Err(_) => test.assert(false)
 
     test.case("a list of three I32 is the single byte 35")
     var d = room(4)
-    match pqthrift.write_list_header(PqThriftI32, 3, d)
+    match pqthrift.write_list_header(PqThriftI32, 3, var d)
         Ok(n)  =>
             test.assert_eq(n, 1)
-            test.assert_eq(landed(d, 1), "35")
+            test.assert_eq(landed(var d, 1), "35")
         Err(_) => test.assert(false)
 
     test.case("a list of twenty moves the count to a varint: f514")
     var e = room(4)
-    match pqthrift.write_list_header(PqThriftI32, 20, e)
+    match pqthrift.write_list_header(PqThriftI32, 20, var e)
         Ok(n)  =>
             test.assert_eq(n, 2)
-            test.assert_eq(landed(e, 2), "f514")
+            test.assert_eq(landed(var e, 2), "f514")
         Err(_) => test.assert(false)
 
 @test
 fn test_a_write_past_the_cursor_room_is_refused() [io]
     var tiny = room(1)
-    match pqthrift.write_varint(300, tiny)
+    match pqthrift.write_varint(300, var tiny)
         Ok(_)  => test.assert(false)
         Err(_) => test.assert(true)
 

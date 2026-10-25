@@ -55,6 +55,8 @@ use pqcomp
 use pqlevel
 use pqmeta
 use pqpage
+use pqfault
+use pqtype
 
 // Why the reader wants a range.
 //

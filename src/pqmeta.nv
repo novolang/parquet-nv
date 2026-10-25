@@ -44,6 +44,8 @@
 
 use arrowbuf
 use pqencode
+use pqfault
+use pqtype
 
 // What a column chunk's pages are compressed with.
 pub enum PqCodec
