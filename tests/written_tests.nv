@@ -1,0 +1,308 @@
+// written_tests.nv — files written by parquet-nv, to be read back by pyarrow.
+//
+// Each test builds a file with the writer, reads it back with this
+// package's own reader, and compares it byte for byte with the golden file
+// committed under tests/fixtures/.  tests/fixtures/check_written.py then
+// opens every committed `nv_*.parquet` with pyarrow and compares what
+// pyarrow reads with the `nv_*.expected` text written beside it, so the
+// bytes this package emits are judged by an implementation that shares no
+// code with it.  Run the tests with PQ_REGEN=1 to rewrite the golden files
+// after an intended change, then run check_written.py.
+
+use std.test
+use std.list
+use std.str
+use pqwrite
+use pqread
+use pqmeta
+use pqarrow
+use pqcomp
+use pqtype
+use pqencode
+use pqfault
+use arrowcol
+use arrowtype
+use arrowbuf
+
+fn cfg() -> PqCodecConfig
+    pqcomp.default_config()
+
+fn leaf(name: Str, rep: PqRepetition, physical: PqPhysical) -> PqSchemaElement
+    pqtype.leaf(name, rep, physical)
+
+fn schema_six() -> PqSchema
+    let text = pqtype.annotated_leaf("label", PqOptional, PqByteArray, 0, PqLogString)
+    let root = pqtype.group("schema", PqRequired,
+                            [leaf("qty", PqRequired, PqInt64), leaf("price", PqOptional, PqDouble),
+                             leaf("flag", PqRequired, PqBoolean), text,
+                             leaf("cnt", PqOptional, PqInt32), leaf("ratio", PqRequired, PqFloat)])
+    match pqtype.schema(root)
+        Ok(s)  => s
+        Err(_) => PqSchema { root: root, columns: [] }
+
+fn dbits(v: Float) -> Str
+    str.from_int(float.to_bits(v))
+
+fn names() -> [Str]
+    ["north", "south", "east", "west"]
+
+// The rows `lo..hi` of the six-column table.
+fn qty_of(i: Int) -> Int
+    i * 1000003 - 17
+
+fn price_of(i: Int) -> Float
+    i * 0.25 - 1.0
+
+fn cnt_of(i: Int) -> Int
+    i * 7919 - 50000
+
+fn ratio_of(i: Int) -> Float
+    i * 0.5 - 4.0
+
+// The text the Python checker prints for the whole table.
+fn expected_six(rows: Int) -> Str
+    var cols: [[Str]] = [[], [], [], [], [], []]
+    for i in 0..rows
+        list.push(cols[0], str.from_int(qty_of(i)))
+        list.push(cols[1], if i % 4 == 1 then "null" else dbits(price_of(i)))
+        list.push(cols[2], if i % 3 == 0 then "1" else "0")
+        list.push(cols[3], if i % 5 == 2 then "null" else bytes.to_hex(bytes.from_str(names()[i % 4])))
+        list.push(cols[4], if i % 6 == 5 then "null" else str.from_int(cnt_of(i)))
+        list.push(cols[5], dbits(ratio_of(i)))
+    let heads = ["qty", "price", "flag", "label", "cnt", "ratio"]
+    var out = ""
+    for c in 0..6
+        out = out + heads[c] + "=" + str.join(cols[c], ",") + "\n"
+    out
+
+// The six-column file: two row groups, pages of five rows, the label
+// column dictionary-encoded when asked.
+fn six_file(codec: PqCodec, dictionary: Bool) -> Bytes
+    let cols = schema_six().columns
+    var w = pqwrite.writer(schema_six(), codec, cfg())!
+    var scratch = bytes.cursor_le(bytes.zeros(65536))
+    var dst = bytes.cursor_le(bytes.zeros(262144))
+    let buf = pqwrite.page_buf()
+    let (w1, _) = pqwrite.write_prologue(w, var dst)!
+    w = w1
+    var lo = 0
+    for hi in [13, 25]
+        w = pqwrite.open_row_group(w)!
+        for c in 0..6
+            var at = lo
+            if c == 3 and dictionary
+                let (w2, _) = pqwrite.write_dictionary_page(w, cols[3], [bytes.from_str("north"), bytes.from_str("south"), bytes.from_str("east"), bytes.from_str("west")], buf, var scratch, var dst)!
+                w = w2
+            while at < hi
+                let up = if at + 5 < hi
+                    at + 5
+                else
+                    hi
+                var defs: [Int] = []
+                var qs: [Int] = []
+                var fs_: [Float] = []
+                var bs: [Bool] = []
+                var ls: [Bytes] = []
+                var codes: [Int] = []
+                for i in at..up
+                    match c
+                        0 =>
+                            list.push(qs, qty_of(i))
+                            list.push(defs, 0)
+                        1 =>
+                            list.push(defs, if i % 4 == 1 then 0 else 1)
+                            if i % 4 != 1
+                                list.push(fs_, price_of(i))
+                        2 =>
+                            list.push(bs, i % 3 == 0)
+                            list.push(defs, 0)
+                        3 =>
+                            list.push(defs, if i % 5 == 2 then 0 else 1)
+                            if i % 5 != 2
+                                list.push(ls, bytes.from_str(names()[i % 4]))
+                                list.push(codes, i % 4)
+                        4 =>
+                            list.push(defs, if i % 6 == 5 then 0 else 1)
+                            if i % 6 != 5
+                                list.push(qs, cnt_of(i))
+                        _ =>
+                            list.push(fs_, ratio_of(i))
+                            list.push(defs, 0)
+                let reps = list.zeros(up - at)
+                match c
+                    0 =>
+                        let (w3, _) = pqwrite.write_int_page(w, cols[0], qs, defs, reps, buf, var scratch, var dst)!
+                        w = w3
+                    1 =>
+                        let (w3, _) = pqwrite.write_float_page(w, cols[1], fs_, defs, reps, buf, var scratch, var dst)!
+                        w = w3
+                    2 =>
+                        let (w3, _) = pqwrite.write_bool_page(w, cols[2], bs, defs, reps, buf, var scratch, var dst)!
+                        w = w3
+                    3 =>
+                        if dictionary
+                            let (w3, _) = pqwrite.write_index_page(w, cols[3], codes, 4, defs, reps, buf, var scratch, var dst)!
+                            w = w3
+                        else
+                            let (w3, _) = pqwrite.write_bytes_page(w, cols[3], ls, defs, reps, buf, var scratch, var dst)!
+                            w = w3
+                    4 =>
+                        let (w3, _) = pqwrite.write_int_page(w, cols[4], qs, defs, reps, buf, var scratch, var dst)!
+                        w = w3
+                    _ =>
+                        let (w3, _) = pqwrite.write_float_page(w, cols[5], fs_, defs, reps, buf, var scratch, var dst)!
+                        w = w3
+                at = up
+            var st = pqwrite.int_stats([], 0)
+            match c
+                0 => st = pqwrite.int_stats(ints_of(lo, hi, 0), 0)
+                1 => st = pqwrite.float_stats(floats_of(lo, hi), nulls_of(lo, hi, 4, 1))
+                4 => st = pqwrite.int_stats(ints_of(lo, hi, 4), nulls_of(lo, hi, 6, 5))
+                5 => st = pqwrite.float_stats(ratios_of(lo, hi), 0)
+                _ => st = pqwrite.int_stats([], 0)
+            w = pqwrite.close_chunk(w, cols[c], st, c != 2 and c != 3)!
+        w = pqwrite.close_row_group(w, hi - lo)!
+        lo = hi
+    let (w4, n) = pqwrite.finish(w, var dst)!
+    bytes.slice(dst.finish(), 0, w4.written)
+
+fn ints_of(lo: Int, hi: Int, which: Int) -> [Int]
+    var out: [Int] = []
+    for i in lo..hi
+        if which == 0
+            list.push(out, qty_of(i))
+        else
+            if i % 6 != 5
+                list.push(out, cnt_of(i))
+    out
+
+fn floats_of(lo: Int, hi: Int) -> [Float]
+    var out: [Float] = []
+    for i in lo..hi
+        if i % 4 != 1
+            list.push(out, price_of(i))
+    out
+
+fn ratios_of(lo: Int, hi: Int) -> [Float]
+    var out: [Float] = []
+    for i in lo..hi
+        list.push(out, ratio_of(i))
+    out
+
+fn nulls_of(lo: Int, hi: Int, modulus: Int, hit: Int) -> Int
+    var n = 0
+    for i in lo..hi
+        if i % modulus == hit
+            n = n + 1
+    n
+
+fn golden(name: Str) -> Bytes
+    fs.read_bytes("tests/fixtures/" + name + ".parquet") ?? bytes.zeros(0)
+
+// Writes the golden file and its text when PQ_REGEN is set; otherwise
+// compares with what is committed.
+fn settle(name: Str, file: Bytes, text: Str) -> Bool
+    if (env.get("PQ_REGEN") ?? "") != ""
+        let path = "tests/fixtures/" + name + ".parquet"
+        let _ = fs.delete(path)
+        match fs.open_write(path)
+            Some(fd) =>
+                let _ = fs.write_at(fd, 0, bytes.to_byte_list(file))
+                fs.close(fd)
+            None => 0
+        let _ = fs.write("tests/fixtures/" + name + ".expected", text)
+        return true
+    bytes.to_hex(golden(name)) == bytes.to_hex(file) and (fs.read("tests/fixtures/" + name + ".expected") ?? "") == text
+
+@test
+fn test_the_six_column_file_is_the_same_bytes_under_every_codec_it_can_write() [io, fs]
+    for codec in pqcomp.writable_codecs()
+        let name = "nv_six_" + str.lower(pqmeta.codec_name(codec))
+        test.case(name)
+        test.assert(settle(name, six_file(codec, false), expected_six(25)))
+
+@test
+fn test_a_dictionary_page_and_index_pages_are_the_same_bytes_too() [io, fs]
+    test.assert(settle("nv_six_dictionary", six_file(PqZstd, true), expected_six(25)))
+
+// ── Arrow arrays into a file ────────────────────────────────────────
+
+fn put_le(var c: Cursor, v: Int, width: Int)
+    for k in 0..width
+        c.put_u8((v >> (8 * k)) & 255)
+
+// A body holding, from offset 0: the list validity (one byte), the list
+// offsets (nine entries), the child int64 values, a text column's
+// validity, offsets and bytes, and a double column's validity and values.
+// Rows: eight lists `[], [1], [2, 3], null, [4, 5, 6], [7], [], [8, 9]`
+// (each value times 1000000007), eight texts with two nulls, and eight
+// doubles with one null.
+fn arrow_body() -> Bytes
+    var c = bytes.cursor_le(bytes.zeros(1024))
+    c.put_u8(247)
+    c.seek(8)
+    var at = 0
+    put_le(var c, 0, 4)
+    for n in [0, 1, 2, 0, 3, 1, 0, 2]
+        at = at + n
+        put_le(var c, at, 4)
+    c.seek(48)
+    for v in [1, 2, 3, 4, 5, 6, 7, 8, 9]
+        put_le(var c, v * 1000000007, 8)
+    c.seek(128)
+    c.put_u8(219)
+    c.seek(136)
+    var total = 0
+    put_le(var c, 0, 4)
+    for n in [3, 5, 0, 4, 3, 0, 5, 4]
+        total = total + n
+        put_le(var c, total, 4)
+    c.seek(176)
+    c.put_bytes(bytes.from_str("onethreefouronethreefour"))
+    c.seek(256)
+    c.put_u8(247)
+    c.seek(264)
+    for i in 0..8
+        c.put_u64(float.to_bits(i * 0.125))
+    c.finish()
+
+fn arrow_schema() -> arrowtype.ArrowSchema
+    arrowtype.schema([arrowtype.nested_field("tags", ArrowList, true, [arrowtype.field("item", ArrowInt64, false)]),
+                      arrowtype.field("word", ArrowUtf8, true),
+                      arrowtype.field("x", ArrowFloat64, true)])
+
+fn arrow_batch() -> arrowcol.ArrowBatch
+    let child = arrowcol.array(ArrowInt64, 9, 0, [arrowbuf.no_buffer(), arrowbuf.buffer(48, 72)])
+    let tags = arrowcol.nested_array(ArrowList, 8, 1, [arrowbuf.buffer(0, 1), arrowbuf.buffer(8, 36)], [child])
+    let word = arrowcol.array(ArrowUtf8, 8, 2, [arrowbuf.buffer(128, 1), arrowbuf.buffer(136, 36), arrowbuf.buffer(176, 24)])
+    let x = arrowcol.array(ArrowFloat64, 8, 1, [arrowbuf.buffer(256, 1), arrowbuf.buffer(264, 64)])
+    arrowcol.batch(arrow_schema(), [tags, word, x], 8)
+
+fn arrow_expected() -> Str
+    var words: [Str] = []
+    for w in ["one", "three", "", "four", "one", "", "three", "four"]
+        list.push(words, if w == "" then "null" else bytes.to_hex(bytes.from_str(w)))
+    var xs: [Str] = []
+    for i in 0..8
+        list.push(xs, if i == 3 then "null" else dbits(i * 0.125))
+    let k = 1000000007
+    "tags=[],[${k}],[${2 * k};${3 * k}],null,[${4 * k};${5 * k};${6 * k}],[${7 * k}],[],[${8 * k};${9 * k}]\n"
+        + "word=" + str.join(words, ",") + "\nx=" + str.join(xs, ",") + "\n"
+
+// A file from the arrow batch, at one row per page.
+fn arrow_file(codec: PqCodec) -> Bytes
+    let parquet = pqarrow.parquet_schema_of(arrow_schema())!
+    var w = pqwrite.writer(parquet, codec, cfg())!
+    var scratch = bytes.cursor_le(bytes.zeros(65536))
+    var dst = bytes.cursor_le(bytes.zeros(262144))
+    let (w1, _) = pqwrite.write_prologue(w, var dst)!
+    let (w2, _) = pqarrow.batch_to_row_group(w1, arrow_body(), arrow_batch(), 3, pqwrite.page_buf(), var scratch, var dst)!
+    let (w3, _) = pqwrite.finish(w2, var dst)!
+    bytes.slice(dst.finish(), 0, w3.written)
+
+@test
+fn test_an_arrow_batch_with_a_list_text_and_nulls_is_written_as_pages_of_records() [io, fs]
+    for codec in [PqUncompressed, PqZstd]
+        let name = "nv_arrow_" + str.lower(pqmeta.codec_name(codec))
+        test.case(name)
+        test.assert(settle(name, arrow_file(codec), arrow_expected()))

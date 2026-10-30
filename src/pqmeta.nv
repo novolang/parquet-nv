@@ -219,7 +219,10 @@ pub fn read_footer(src: Bytes, at: Int, len: Int) -> Result<PqFileMeta, PqFault>
 // wrongly for years.  Every implementation that reads real files
 // computes it this way; this one says so out loud.
 pub fn chunk_start(c: PqColumnChunk) -> Int
-    if c.dictionary_page_offset >= 0 and c.dictionary_page_offset < c.data_page_offset
+    // Offset 0 is where the opening PAR1 is, so it is a writer's "none" and
+    // not a dictionary; and a chunk with no data page may leave its data
+    // offset at 0 beside a real dictionary offset.
+    if c.dictionary_page_offset > 0 and (c.data_page_offset <= 0 or c.dictionary_page_offset < c.data_page_offset)
         return c.dictionary_page_offset
     c.data_page_offset
 

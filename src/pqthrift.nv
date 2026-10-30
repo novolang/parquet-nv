@@ -224,8 +224,13 @@ pub fn read_list_header(src: Bytes,
     if c.at >= bytes.len(src)
         return Err(past_end(c.at, 1))
     let b = byte_of(src, c.at)
-    let element = type_of_code(b & 15)!
     var count = b >> 4
+    // An empty list carries no elements, so some writers leave its element
+    // type as zero.
+    let element = if b == 0
+        PqThriftStop
+    else
+        type_of_code(b & 15)!
     var after = c.at + 1
     if count == 15
         let (value, next) = raw_varint(src, after)!

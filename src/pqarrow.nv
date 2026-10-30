@@ -337,7 +337,8 @@ pub fn offsets_to_levels(body: Bytes, a: arrowcol.ArrowArray,
             list.push(defs, k - 2)
             list.push(reps, 0)
         else
-            let (start, len) = af(arrowcol.child_range(body, a, i))!
+            let (start, end) = af(arrowcol.child_range(body, a, i))!
+            let len = end - start
             if len == 0
                 list.push(defs, k - 1)
                 list.push(reps, 0)
@@ -856,8 +857,8 @@ fn encode_chunk(w: PqWriter, body: Bytes, a: arrowcol.ArrowArray, col: PqColumn,
     else
         for i in 0..a.length
             if af(arrowcol.is_valid(body, a, i))!
-                let (s, n) = af(arrowcol.child_range(body, a, i))!
-                for j in 0..n
+                let (s, e) = af(arrowcol.child_range(body, a, i))!
+                for j in 0..(e - s)
                     if af(arrowcol.is_valid(body, leaf, s + j))!
                         list.push(idxs, s + j)
     // Where each record begins among the slots.

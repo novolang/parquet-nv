@@ -1,0 +1,152 @@
+// oracle_tests.nv — files written by pyarrow, read back by parquet-nv.
+//
+// The fixtures under tests/fixtures/py_*.parquet are written by
+// tests/fixtures/make_fixtures.py with pyarrow, an implementation that
+// shares no code with this package.  Each has a text file beside it that
+// the same script wrote from pyarrow's own view of the values, so the
+// assertion here is one implementation's reading against another's:
+// every codec, both data page versions, dictionary and delta and
+// byte-stream-split pages, lists, many pages and row groups, INT96.
+
+use std.test
+use std.list
+use std.str
+use pqmeta
+use pqread
+use pqarrow
+use pqcomp
+use pqfault
+use arrowcol
+use arrowtype
+use arrowbuf
+
+fn a_config() -> PqCodecConfig
+    pqcomp.default_config()
+
+// One value of a column as the text make_fixtures.py prints it.
+fn cell(body: Bytes, a: arrowcol.ArrowArray, i: Int) -> Str
+    match arrowcol.is_null(body, a, i)
+        Ok(true)  => return "null"
+        _         => 0
+    match a.data_type
+        ArrowNull => "null"
+        ArrowBool =>
+            match arrowcol.bool_at(body, a, i)
+                Ok(b)  => if b then "1" else "0"
+                Err(_) => "ERR"
+        ArrowFloat32 => float_cell(body, a, i)
+        ArrowFloat64 => float_cell(body, a, i)
+        ArrowFloat16 => float_cell(body, a, i)
+        ArrowUtf8 => span_cell(body, a, i)
+        ArrowBinary => span_cell(body, a, i)
+        ArrowFixedSizeBinary(_) => span_cell(body, a, i)
+        ArrowDecimal128(_, _) =>
+            match arrowcol.decimal_bytes_at(body, a, i)
+                Ok(s)  => bytes.to_hex(bytes.slice(body, s.start, s.start + s.len))
+                Err(_) => "ERR"
+        ArrowList =>
+            match arrowcol.list_at(body, a, i)
+                Err(_)  => "ERR"
+                Ok(sub) =>
+                    var parts: [Str] = []
+                    for j in 0..sub.length
+                        list.push(parts, cell(body, sub, j))
+                    "[" + str.join(parts, ";") + "]"
+        _ =>
+            match arrowcol.int_at(body, a, i)
+                Ok(v)  => str.from_int(v)
+                Err(_) => "ERR"
+
+fn float_cell(body: Bytes, a: arrowcol.ArrowArray, i: Int) -> Str
+    match arrowcol.float_at(body, a, i)
+        Ok(v)  => str.from_int(float.to_bits(v))
+        Err(_) => "ERR"
+
+fn span_cell(body: Bytes, a: arrowcol.ArrowArray, i: Int) -> Str
+    match arrowcol.span_at(body, a, i)
+        Ok(s)  => bytes.to_hex(bytes.slice(body, s.start, s.start + s.len))
+        Err(_) => "ERR"
+
+// A whole file as text: every row group decoded into an Arrow batch in a
+// body of its own, the columns' cells joined across row groups.
+fn render(file: Bytes, supplied: [PqDecompressor]) -> Result<Str, PqFault>
+    let n = bytes.len(file)
+    let (at, len) = pqmeta.footer_position(bytes.slice(file, n - 8, n), n)!
+    let m = pqmeta.read_footer(file, at, len)!
+    var names: [Str] = []
+    var cells: [[Str]] = []
+    for f in pqarrow.arrow_schema_of(m.schema)!.fields
+        list.push(names, f.name)
+        list.push(cells, [])
+    for rg in 0..list.len(m.row_groups)
+        var dst = bytes.cursor_le(bytes.zeros(pqarrow.batch_body_bound(m, rg, [])!))
+        let (batch, _) = pqarrow.row_group_to_batch(file, 0, m, rg, [], supplied, a_config(), var dst)!
+        let body = dst.finish()
+        for c in 0..list.len(batch.columns)
+            for i in 0..batch.columns[c].length
+                list.push(cells[c], cell(body, batch.columns[c], i))
+    var out = ""
+    for c in 0..list.len(names)
+        out = out + names[c] + "=" + str.join(cells[c], ",") + "\n"
+    Ok(out)
+
+fn fixture(name: Str) -> Bytes
+    fs.read_bytes("tests/fixtures/" + name + ".parquet") ?? bytes.zeros(0)
+
+fn expected(name: Str) -> Str
+    fs.read("tests/fixtures/" + name + ".expected") ?? "missing"
+
+fn reads_as_pyarrow_does(name: Str) -> Bool
+    match render(fixture(name), [])
+        Ok(text) => text == expected(name)
+        Err(_)   => false
+
+@test
+fn test_every_codec_pyarrow_writes_that_this_build_runs_reads_identically() [io, fs]
+    for name in ["py_flat_none", "py_flat_gzip", "py_flat_zstd", "py_flat_lz4"]
+        test.case(name)
+        test.assert(reads_as_pyarrow_does(name))
+
+@test
+fn test_both_data_page_versions_read_identically() [io, fs]
+    for name in ["py_flat_v2_zstd", "py_flat_v2_dict", "py_flat_v1_dict"]
+        test.case(name)
+        test.assert(reads_as_pyarrow_does(name))
+
+@test
+fn test_every_value_encoding_reads_identically() [io, fs]
+    for name in ["py_enc_delta", "py_enc_delta_text", "py_enc_delta_text2", "py_enc_split", "py_enc_rle_bool"]
+        test.case(name)
+        test.assert(reads_as_pyarrow_does(name))
+
+@test
+fn test_nested_lists_read_identically_in_one_page_and_in_many() [io, fs]
+    for name in ["py_lists_v1", "py_lists_v2_zstd", "py_lists_pages"]
+        test.case(name)
+        test.assert(reads_as_pyarrow_does(name))
+
+@test
+fn test_many_pages_and_row_groups_read_identically() [io, fs]
+    for name in ["py_many_groups", "py_many_dict_pages", "py_stats", "py_nulls", "py_empty"]
+        test.case(name)
+        test.assert(reads_as_pyarrow_does(name))
+
+@test
+fn test_int96_reads_as_the_nanoseconds_pyarrow_reports() [io, fs]
+    test.assert(reads_as_pyarrow_does("py_int96"))
+
+@test
+fn test_snappy_and_brotli_are_refused_by_name_and_are_not_corruption() [io, fs]
+    for name in ["py_flat_snappy", "py_flat_brotli"]
+        test.case(name)
+        match render(fixture(name), [])
+            Ok(_)  => test.assert(false)
+            Err(f) => test.assert(pqfault.is_unavailable(f))
+
+@test
+fn test_a_struct_and_a_map_are_named_as_not_read_here() [io, fs]
+    for name in ["py_struct", "py_map"]
+        test.case(name)
+        match render(fixture(name), [])
+            Ok(_)  => test.assert(false)
+            Err(f) => test.assert(pqfault.is_unavailable(f))
