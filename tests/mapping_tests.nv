@@ -1,0 +1,79 @@
+// mapping_tests.nv — every row of the two type tables and every name.
+
+use std.test
+use std.list
+use std.str
+use pqarrow
+use pqtype
+use arrowtype
+
+fn arrow_of(p: PqPhysical, l: PqLogical, w: Int) -> Str
+    match pqarrow.arrow_type_of(p, l, w)
+        Ok(t)  => arrowtype.type_name(t)
+        Err(_) => "refused"
+
+@test
+fn test_every_physical_and_logical_pair_has_an_arrow_type() [io]
+    let rows = [(PqBoolean, PqLogNone, 0), (PqInt32, PqLogDate, 0), (PqInt32, PqLogTime(true, PqMillis), 0),
+                (PqInt32, PqLogDecimal(9, 2), 0), (PqInt32, PqLogInteger(8, true), 0),
+                (PqInt32, PqLogInteger(8, false), 0), (PqInt32, PqLogInteger(16, true), 0),
+                (PqInt32, PqLogInteger(16, false), 0), (PqInt32, PqLogInteger(32, false), 0),
+                (PqInt32, PqLogUnknown("UNKNOWN"), 0), (PqInt32, PqLogNone, 0),
+                (PqInt64, PqLogTimestamp(true, PqNanos), 0), (PqInt64, PqLogTime(false, PqMicros), 0),
+                (PqInt64, PqLogTime(false, PqNanos), 0), (PqInt64, PqLogDecimal(18, 3), 0),
+                (PqInt64, PqLogInteger(64, false), 0), (PqInt64, PqLogNone, 0), (PqInt96, PqLogNone, 0),
+                (PqFloat, PqLogNone, 0), (PqDouble, PqLogNone, 0), (PqByteArray, PqLogString, 0),
+                (PqByteArray, PqLogEnum, 0), (PqByteArray, PqLogJson, 0), (PqByteArray, PqLogDecimal(30, 2), 0),
+                (PqByteArray, PqLogNone, 0), (PqFixedLenByteArray, PqLogFloat16, 2),
+                (PqFixedLenByteArray, PqLogUuid, 16), (PqFixedLenByteArray, PqLogDecimal(20, 2), 9),
+                (PqFixedLenByteArray, PqLogNone, 7)]
+    for r in rows
+        test.assert(arrow_of(r.0, r.1, r.2) != "refused")
+    test.assert_eq(arrow_of(PqFixedLenByteArray, PqLogNone, 0), "refused")
+
+@test
+fn test_every_arrow_type_that_parquet_stores_maps_back() [io]
+    let types = [ArrowBool, ArrowInt8, ArrowInt16, ArrowInt32, ArrowInt64, ArrowUInt8, ArrowUInt16,
+                 ArrowUInt32, ArrowUInt64, ArrowFloat16, ArrowFloat32, ArrowFloat64, ArrowUtf8,
+                 ArrowLargeUtf8, ArrowBinary, ArrowLargeBinary, ArrowFixedSizeBinary(5),
+                 ArrowDecimal128(20, 2), ArrowDate32, ArrowTime32(ArrowMilli), ArrowTime64(ArrowMicro),
+                 ArrowTime64(ArrowNano), ArrowTimestamp(ArrowMilli, "UTC"), ArrowTimestamp(ArrowMicro, ""),
+                 ArrowTimestamp(ArrowNano, "UTC")]
+    for t in types
+        match pqarrow.parquet_type_of(t)
+            Ok(p)  => test.assert(str.len(pqtype.physical_name(p.0)) > 0)
+            Err(_) => test.assert(false)
+    test.assert(failed_type(ArrowDate64))
+    test.assert(failed_type(ArrowTimestamp(ArrowSecond, "")))
+
+fn failed_type(t: arrowtype.ArrowType) -> Bool
+    match pqarrow.parquet_type_of(t)
+        Err(_) => true
+        Ok(_)  => false
+
+@test
+fn test_every_name_and_every_annotation_promotes_and_demotes() [io]
+    for p in [PqBoolean, PqInt32, PqInt64, PqInt96, PqFloat, PqDouble, PqByteArray, PqFixedLenByteArray]
+        test.assert(str.len(pqtype.physical_name(p)) > 0)
+    for l in [PqLogNone, PqLogString, PqLogEnum, PqLogDecimal(5, 2), PqLogDate, PqLogTime(true, PqMillis),
+              PqLogTime(false, PqMicros), PqLogTimestamp(true, PqNanos), PqLogInteger(8, true), PqLogJson, PqLogBson,
+              PqLogUuid, PqLogFloat16, PqLogList, PqLogMap, PqLogUnknown("X")]
+        test.assert(str.len(pqtype.logical_name(l)) > 0)
+        test.assert(not pqtype.converted_disagrees(PqSchemaElement { name: "e", repetition: PqOptional, physical: PqInt32,
+                                                                       type_length: 0, converted: pqtype.converted_of(l),
+                                                                       logical: l, children: [], field_id: 0 - 1 }))
+    for c in [PqConvNone, PqConvUtf8, PqConvMap, PqConvMapKeyValue, PqConvList, PqConvEnum, PqConvDecimal, PqConvDate,
+              PqConvTimeMillis, PqConvTimeMicros, PqConvTimestampMillis, PqConvTimestampMicros, PqConvUint8, PqConvUint16,
+              PqConvUint32, PqConvUint64, PqConvInt8, PqConvInt16, PqConvInt32, PqConvInt64, PqConvJson, PqConvBson,
+              PqConvInterval]
+        let e = PqSchemaElement { name: "e", repetition: PqOptional, physical: PqInt32, type_length: 0, converted: c,
+                                  logical: PqLogNone, children: [], field_id: 0 - 1 }
+        test.assert(str.len(pqtype.logical_name(pqtype.logical_of(e))) > 0)
+    test.assert(str.len(pqtype.logical_name(PqLogInteger(7, true))) > 0)
+    test.assert(pqtype.converted_of(PqLogInteger(7, true)) == PqConvNone)
+    test.assert(pqtype.converted_of(PqLogInteger(7, false)) == PqConvNone)
+    test.assert(pqtype.converted_of(PqLogTime(true, PqNanos)) == PqConvNone)
+    test.assert(pqtype.converted_of(PqLogTimestamp(true, PqMillis)) == PqConvTimestampMillis)
+    test.assert(pqtype.converted_of(PqLogTime(true, PqMicros)) == PqConvTimeMicros)
+    test.assert(pqtype.converted_of(PqLogTimestamp(true, PqMicros)) == PqConvTimestampMicros)
+    test.assert(pqtype.decimal_max_precision(0) == 0)
