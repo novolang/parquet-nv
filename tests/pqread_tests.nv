@@ -457,3 +457,616 @@ fn test_a_row_group_the_file_does_not_have_is_refused() [io]
     match pqread.read_row_group(tiny_file(), 41, 0, ["id"])
         Ok(_)  => test.assert(false)
         Err(_) => test.assert(true)
+
+// ── Driving the request machine by hand ─────────────────────────────
+
+// A reader of `file` with nothing chosen.
+fn reader_of(file: Bytes) -> PqReader
+    PqReader { file_len: bytes.len(file), projection: [], row_groups: [], use_page_index: false,
+               page_limit: 1048576, decompressors: [], config: a_config(), has_footer: false, phase: 0,
+               meta: pqread.empty_meta(), queue: [], queue_rg: [], queue_path: [] }
+
+// The bytes of `file` that a request names, as a host would read them.
+fn answer(file: Bytes, at: Int, len: Int) -> Bytes
+    bytes.slice(file, at, at + len)
+
+// The reader after the tail and the footer have both been supplied.
+fn past_footer(file: Bytes, r: PqReader) -> PqStep
+    let n = bytes.len(file)
+    let t = match pqread.supply(r, n - 8, answer(file, n - 8, 8))
+        Ok(s)  => s
+        Err(_) => PqStep { reader: r, request: PqDone, events: [] }
+    match t.request
+        PqWantRange(at, len, _) =>
+            match pqread.supply(t.reader, at, answer(file, at, len))
+                Ok(s)  => s
+                Err(_) => t
+        _                       => t
+
+// The number of events of each kind in a list: footers, chunks, pages,
+// missing codecs.
+fn count_events(es: [PqEvent]) -> [Int]
+    var n = [0, 0, 0, 0]
+    for e in es
+        match e
+            PqFooterReady(_)           =>
+                n[0] = n[0] + 1
+            PqChunkReady(_, _, _, _)   =>
+                n[1] = n[1] + 1
+            PqPageReady(_, _, _, _, _) =>
+                n[2] = n[2] + 1
+            PqCodecMissing(_)          =>
+                n[3] = n[3] + 1
+    n
+
+@test
+fn test_a_reader_of_a_file_too_short_to_hold_a_footer_refuses_to_start() [io]
+    test.case("eight bytes cannot hold PAR1, a footer, its length and PAR1 again")
+    match pqread.step(pqread.reader(8))
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            match f
+                PqTooShort(len, _) => test.assert(len == 8)
+                _                  => test.assert(false)
+
+    test.case("and twelve bytes is the least that is asked about")
+    match pqread.step(pqread.reader(12))
+        Ok(s)  => test.assert(count_events(s.events)[0] == 0)
+        Err(_) => test.assert(false)
+
+    test.case("the same rule holds for reading the footer alone from a source")
+    match pqread.read_footer_from(tiny_file(), 11)
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            match f
+                PqTooShort(len, _) => test.assert(len == 11)
+                _                  => test.assert(false)
+
+@test
+fn test_the_footer_range_is_checked_for_offset_and_length_before_it_is_decoded() [io]
+    let file = tiny_file().body
+    let n = bytes.len(file)
+    let r = reader_of(file)
+    let asked = match pqread.supply(r, n - 8, answer(file, n - 8, 8))
+        Ok(s)  => s
+        Err(_) => PqStep { reader: r, request: PqDone, events: [] }
+
+    test.case("the tail names the footer: 29 bytes at offset 4")
+    match asked.request
+        PqWantRange(at, len, why) =>
+            test.assert(at == 4)
+            test.assert(len == 29)
+            match why
+                PqForFooter => test.assert(true)
+                _           => test.assert(false)
+        _                         => test.assert(false)
+
+    test.case("bytes from an offset that was not asked for are a protocol error of the host")
+    match pqread.supply(asked.reader, 5, answer(file, 5, 29))
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            match f
+                PqRangeMismatch(want, got, _) =>
+                    test.assert(want == 4)
+                    test.assert(got == 5)
+                _                             => test.assert(false)
+
+    test.case("fewer bytes than were asked for are PqRangeShort, which is incomplete rather than corrupt")
+    match pqread.supply(asked.reader, 4, answer(file, 4, 20))
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            test.assert(pqfault.is_incomplete(f))
+            match f
+                PqRangeShort(want, got, _) =>
+                    test.assert(want == 29)
+                    test.assert(got == 20)
+                _                          => test.assert(false)
+
+    test.case("a tail read from the wrong offset is refused too")
+    match pqread.supply(r, 0, answer(file, 0, 8))
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            match f
+                PqRangeMismatch(want, got, _) =>
+                    test.assert(want == n - 8)
+                    test.assert(got == 0)
+                _                             => test.assert(false)
+
+    test.case("and the right bytes give the footer, then nothing more to read")
+    match pqread.supply(asked.reader, 4, answer(file, 4, 29))
+        Err(_) => test.assert(false)
+        Ok(s)  =>
+            test.assert(count_events(s.events)[0] == 1)
+            match s.request
+                PqDone => test.assert(true)
+                _      => test.assert(false)
+            match pqread.footer_of(s.reader)
+                Ok(m)  => test.assert(m.version == 1)
+                Err(_) => test.assert(false)
+
+@test
+fn test_a_reader_whose_next_request_is_not_a_range_refuses_an_answer() [io]
+    test.case("an answer to a request for nothing is a protocol error of the host")
+    let r = PqReader { file_len: 100, projection: [], row_groups: [], use_page_index: false,
+                       page_limit: 1048576, decompressors: [], config: a_config(), has_footer: true,
+                       phase: 2, meta: pqread.empty_meta(), queue: [PqDone], queue_rg: [0],
+                       queue_path: ["a"] }
+    match pqread.supply(r, 7, bytes.zeros(4))
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            match f
+                PqRangeMismatch(want, got, _) =>
+                    test.assert(want == 0 - 1)
+                    test.assert(got == 7)
+                _                             => test.assert(false)
+
+// ── Whole files from the oracle's fixtures ──────────────────────────
+
+// A source over a fixture file.
+fn fixture_source(name: Str) -> InMemory
+    InMemory { body: fs.read_bytes("tests/fixtures/" + name + ".parquet") ?? bytes.zeros(0) }
+
+// A source whose every read fails.
+struct Unreadable
+    code: Int
+
+impl PqSource[] for Unreadable
+    fn read_at(self, at: Int, len: Int) -> Result<Bytes, IoError> []
+        Err(IoNotFound)
+
+// The page numbers of a column's page events, in the order they came.
+fn pages_named(es: [PqEvent], column: Str) -> [Int]
+    var out: [Int] = []
+    for e in es
+        match e
+            PqPageReady(_, path, page, _, _) =>
+                if path == column
+                    list.push(out, page)
+            _                                => 0
+    out
+
+@test
+fn test_a_projection_over_a_real_file_reads_only_the_chunks_it_named() [io, fs]
+    let file = fixture_source("py_flat_none").body
+    let r = pqread.with_projection(reader_of(file), ["i64", "f64"])
+
+    test.case("one footer and one chunk per projected column in the single row group")
+    match pqread.read_all(fixture_source("py_flat_none"), r)
+        Err(_) => test.assert(false)
+        Ok(es) =>
+            let n = count_events(es)
+            test.assert(n[0] == 1)
+            test.assert(n[1] == 2)
+            test.assert(n[2] == 0)
+            test.assert(n[3] == 0)
+
+    test.case("the chunk events name the row group and the column, and span the chunk's own bytes")
+    let s = past_footer(file, r)
+    match s.request
+        PqWantRange(at, len, why) =>
+            match why
+                PqForColumnChunk(rg, path) =>
+                    test.assert(rg == 0)
+                    test.assert(path == "i64")
+                _                          => test.assert(false)
+            match pqread.supply(s.reader, at, answer(file, at, len))
+                Err(_) => test.assert(false)
+                Ok(t)  =>
+                    match t.events[0]
+                        PqChunkReady(rg, path, body_at, body_len) =>
+                            test.assert(rg == 0)
+                            test.assert(path == "i64")
+                            test.assert(body_at == at)
+                            test.assert(body_len == len)
+                        _                                         => test.assert(false)
+                    match t.request
+                        PqWantRange(next_at, _, _) => test.assert(next_at != at)
+                        _                          => test.assert(false)
+        _                         => test.assert(false)
+
+@test
+fn test_several_answers_at_once_are_the_same_as_the_same_answers_in_turn() [io, fs]
+    let file = fixture_source("py_flat_none").body
+    let r = pqread.with_projection(reader_of(file), ["i64", "f64"])
+    let s = past_footer(file, r)
+
+    match s.reader.has_footer
+        true  => test.assert(true)
+        false => test.assert(false)
+
+    match pqread.footer_of(s.reader)
+        Err(_) => test.assert(false)
+        Ok(m)  =>
+            match pqread.ranges_for(m, 0, ["i64", "f64"])
+                Err(_) => test.assert(false)
+                Ok(rs) =>
+                    var bodies: [Bytes] = []
+                    for g in rs
+                        list.push(bodies, answer(file, g.start, g.len))
+
+                    test.case("both chunks come back as events from one call")
+                    match pqread.supply_many(s.reader, rs, bodies)
+                        Err(_) => test.assert(false)
+                        Ok(t)  =>
+                            test.assert(count_events(t.events)[1] == 2)
+                            match t.request
+                                PqDone => test.assert(true)
+                                _      => test.assert(false)
+
+                    test.case("and a wrong body count is refused before any is applied")
+                    match pqread.supply_many(s.reader, rs, [bodies[0]])
+                        Ok(_)  => test.assert(false)
+                        Err(f) =>
+                            match f
+                                PqRangeShort(want, got, _) =>
+                                    test.assert(want == 2)
+                                    test.assert(got == 1)
+                                _                          => test.assert(false)
+
+@test
+fn test_a_codec_this_build_lacks_is_named_once_and_its_columns_are_not_requested() [io, fs]
+    let file = fixture_source("py_flat_snappy").body
+
+    test.case("two Snappy columns give ONE event naming the codec and no chunk request")
+    let r = pqread.with_projection(reader_of(file), ["i32", "i64"])
+    match pqread.read_all(fixture_source("py_flat_snappy"), r)
+        Err(_) => test.assert(false)
+        Ok(es) =>
+            let n = count_events(es)
+            test.assert(n[1] == 0)
+            test.assert(n[3] == 1)
+            for e in es
+                match e
+                    PqCodecMissing(name) => test.assert(name == "SNAPPY")
+                    _                    => 0
+
+    test.case("a caller-supplied decompressor makes the same columns readable")
+    let d = PqDecompressor { codec: PqSnappy, sized_by: same_size, run: same_bytes }
+    match pqread.read_all(fixture_source("py_flat_snappy"), pqread.with_decompressors(r, [d]))
+        Err(_) => test.assert(false)
+        Ok(es) =>
+            let n = count_events(es)
+            test.assert(n[1] == 2)
+            test.assert(n[3] == 0)
+
+@test
+fn test_the_page_index_turns_a_chunk_request_into_one_request_per_page() [io, fs]
+    let file = fixture_source("py_many_groups").body
+    let r = pqread.with_page_index(pqread.with_projection(reader_of(file), ["seq", "cat"]))
+
+    test.case("the chunks are asked for page by page, so no chunk event comes back")
+    match pqread.read_all(fixture_source("py_many_groups"), r)
+        Err(_) => test.assert(false)
+        Ok(es) =>
+            let n = count_events(es)
+            test.assert(n[1] == 0)
+            test.assert(n[2] > 2)
+
+            test.case("the first request of a column is its offset index")
+            let s = past_footer(file, r)
+            match s.request
+                PqWantRange(_, _, why) =>
+                    match why
+                        PqForPageIndex => test.assert(true)
+                        _              => test.assert(false)
+                _                      => test.assert(false)
+
+            test.case("a dictionary-encoded column has a dictionary page, numbered -1, ahead of its data pages")
+            let cat_pages = pages_named(es, "cat")
+            test.assert(cat_pages[0] == 0 - 1)
+            test.assert(cat_pages[1] == 0)
+
+            test.case("and a column without one starts at page 0")
+            test.assert(pages_named(es, "seq")[0] == 0 or pages_named(es, "seq")[0] == 0 - 1)
+
+    test.case("a file written without a page index is still read, whole chunk by whole chunk")
+    let flat = fixture_source("py_flat_none").body
+    let q = pqread.with_page_index(pqread.with_projection(reader_of(flat), ["i64"]))
+    match pqread.read_all(fixture_source("py_flat_none"), q)
+        Err(_) => test.assert(false)
+        Ok(es) =>
+            test.assert(count_events(es)[1] == 1)
+            test.assert(count_events(es)[2] == 0)
+
+@test
+fn test_a_selection_of_row_groups_reads_only_those() [io, fs]
+    let file = fixture_source("py_many_groups").body
+
+    test.case("every row group is read when none is named")
+    let all = reader_of(file)
+    let r_all = pqread.with_projection(all, ["seq"])
+    match pqread.read_all(fixture_source("py_many_groups"), r_all)
+        Err(_) => test.assert(false)
+        Ok(es) => test.assert(count_events(es)[1] > 1)
+
+    test.case("and one when one is named")
+    let one = pqread.with_row_groups(r_all, [1])
+    match pqread.read_all(fixture_source("py_many_groups"), one)
+        Err(_) => test.assert(false)
+        Ok(es) =>
+            test.assert(count_events(es)[1] == 1)
+            for e in es
+                match e
+                    PqChunkReady(rg, _, _, _) => test.assert(rg == 1)
+                    _                         => 0
+
+@test
+fn test_a_source_that_cannot_read_is_reported_as_a_short_range() [io]
+    test.case("the tail read fails first")
+    match pqread.read_all(Unreadable { code: 0 }, pqread.reader(100))
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            test.assert(pqfault.is_incomplete(f))
+            match f
+                PqRangeShort(want, got, _) =>
+                    test.assert(want == 8)
+                    test.assert(got == 0)
+                _                          => test.assert(false)
+
+    test.case("and so does the footer-alone read")
+    match pqread.read_footer_from(Unreadable { code: 0 }, 100)
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(pqfault.is_incomplete(f))
+
+// ── Chunks, dictionaries and pages that are damaged or unusual ──────
+
+// A column of the physical type given, with a fixed width where one is wanted.
+fn column_of(physical: PqPhysical, type_length: Int) -> PqColumn
+    PqColumn { path: "qty", segments: ["qty"], physical: physical, type_length: type_length,
+               logical: PqLogNone, max_definition_level: 0, max_repetition_level: 0, repeated_at: [] }
+
+// A dictionary page header (type 2, `size` bytes either way, `entries`
+// entries, encoding code `encoding` as a zigzag byte) and `size` zero bytes.
+fn dictionary_page(size_zigzag: Str, entries_zigzag: Str, encoding_zigzag: Str, size: Int) -> Bytes
+    hex("1504" + "15" + size_zigzag + "15" + size_zigzag + "4c" + "15" + entries_zigzag + "15"
+        + encoding_zigzag + "00" + "00" + str.repeat("00", size))
+
+// A v1 data page header for the one-page chunk, with the given payload
+// size and CRC fields.
+fn v1_header(compressed: Int, uncompressed: Int, has_crc: Bool, crc: Int, at: Int) -> PqPageHeader
+    PqPageHeader { kind: PqDataPageV1, compressed_size: compressed, uncompressed_size: uncompressed,
+                   crc: crc, has_crc: has_crc, payload_at: at, header_len: 19 }
+
+// A v1 data page's own fields for ten values.
+fn ten_values() -> PqDataPage
+    PqDataPage { num_values: 10, num_non_null: 0 - 1, num_rows: 0 - 1, encoding: PqPlain,
+                 definition_encoding: PqRle, repetition_encoding: PqRle, definition_len: 0,
+                 repetition_len: 0, is_compressed: true, stats: nothing_claimed(), has_stats: false }
+
+@test
+fn test_a_chunk_that_starts_before_the_body_or_runs_past_it_is_a_short_range() [io]
+    test.case("a body that begins after the chunk's first byte cannot hold the chunk")
+    match pqread.pages_of(one_page_chunk(), 2000, qty_chunk(0 - 1, 99))
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            test.assert(pqfault.is_incomplete(f))
+            match f
+                PqRangeShort(want, got, _) =>
+                    test.assert(want == 0 - 1000)
+                    test.assert(got == 99)
+                _                          => test.assert(false)
+
+    test.case("a body that ends inside a page's payload is short by the missing bytes")
+    let cut = bytes.slice(one_page_chunk(), 0, 50)
+    match pqread.pages_of(cut, 1000, qty_chunk(0 - 1, 99))
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            match f
+                PqRangeShort(want, got, _) =>
+                    test.assert(want == 99)
+                    test.assert(got == 50)
+                _                          => test.assert(false)
+
+@test
+fn test_a_dictionary_page_that_is_missing_or_not_plain_is_refused_by_name() [io]
+    var dst = room(64)
+
+    test.case("a chunk whose footer records no dictionary page has none to read")
+    match pqread.dictionary_of(one_page_chunk(), 1000, qty_chunk(0 - 1, 99), qty_column(), [],
+                               a_config(), var dst)
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            test.assert(pqfault.is_corrupt(f))
+            match f
+                PqDictionaryMissing(_) => test.assert(true)
+                _                      => test.assert(false)
+
+    test.case("a dictionary offset that lands on a data page is a missing dictionary")
+    match pqread.dictionary_of(one_page_chunk(), 1000, qty_chunk(1000, 99), qty_column(), [],
+                               a_config(), var dst)
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            match f
+                PqDictionaryMissing(w) => test.assert(w.at == 1000)
+                _                      => test.assert(false)
+
+    test.case("a dictionary stored as RLE_DICTIONARY is refused with the encoding's name")
+    let rle = dictionary_page("50", "0a", "10", 40)
+    match pqread.dictionary_of(rle, 1000, qty_chunk(1000, 53), qty_column(), [], a_config(), var dst)
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            match f
+                PqEncodingUnsupported(name, _) => test.assert(name == pqencode.encoding_name(PqRleDictionary))
+                _                              => test.assert(false)
+
+@test
+fn test_the_entries_of_a_dictionary_are_spans_in_the_callers_cursor_by_physical_type() [io]
+    test.case("byte-array entries are located by their length prefixes, after what the cursor already holds")
+    // Two entries: "ab" and "c", each behind a four-byte length.
+    let text = hex("1504" + "1516" + "1516" + "4c" + "1504" + "1500" + "00" + "00"
+                   + "02000000" + "6162" + "01000000" + "63")
+    var dst = room(64)
+    dst.put_bytes(bytes.zeros(3))
+    match pqread.dictionary_of(text, 1000, qty_chunk(1000, 30), column_of(PqByteArray, 0), [],
+                               a_config(), var dst)
+        Err(_) => test.assert(false)
+        Ok(ss) =>
+            test.assert(list.len(ss) == 2)
+            test.assert(ss[0].start == 3 + 4)
+            test.assert(ss[0].len == 2)
+            test.assert(ss[1].start == 3 + 10)
+            test.assert(ss[1].len == 1)
+
+    test.case("fixed-length entries take the column's declared width")
+    let five = dictionary_page("50", "0a", "00", 40)
+    var wide = room(64)
+    match pqread.dictionary_of(five, 1000, qty_chunk(1000, 53), column_of(PqFixedLenByteArray, 4), [],
+                               a_config(), var wide)
+        Err(_) => test.assert(false)
+        Ok(ss) =>
+            test.assert(list.len(ss) == 5)
+            test.assert(ss[4].start == 16)
+            test.assert(ss[4].len == 4)
+
+    test.case("a fixed-length column that declares no width cannot be sliced")
+    var none = room(64)
+    match pqread.dictionary_of(five, 1000, qty_chunk(1000, 53), column_of(PqFixedLenByteArray, 0), [],
+                               a_config(), var none)
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(pqfault.is_incomplete(f))
+
+    test.case("a dictionary with fewer bytes than its entries need is a short range")
+    let thin = dictionary_page("20", "0a", "00", 16)
+    var small = room(64)
+    match pqread.dictionary_of(thin, 1000, qty_chunk(1000, 29), qty_column(), [], a_config(), var small)
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            match f
+                PqRangeShort(want, got, _) =>
+                    test.assert(want == 40)
+                    test.assert(got == 16)
+                _                          => test.assert(false)
+
+    test.case("a dictionary of booleans is not supported")
+    var flags = room(64)
+    match pqread.dictionary_of(five, 1000, qty_chunk(1000, 53), column_of(PqBoolean, 0), [],
+                               a_config(), var flags)
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            match f
+                PqEncodingUnsupported(name, _) => test.assert(name == "dictionary of BOOLEAN")
+                _                              => test.assert(false)
+
+@test
+fn test_page_payload_checks_the_range_the_checksum_and_the_budget_before_decompressing() [io]
+    let body = one_page_chunk()
+
+    test.case("an uncompressed payload comes back as the bytes the header spans")
+    match pqread.page_payload(body, v1_header(80, 80, false, 0, 19), PqUncompressed, [], a_config(), 1000)
+        Err(_) => test.assert(false)
+        Ok(p)  =>
+            test.assert(bytes.len(p) == 80)
+            test.assert(p == bytes.zeros(80))
+
+    test.case("a CRC that matches the payload is accepted")
+    match pqread.page_payload(body, v1_header(80, 80, true, 2384664806, 19), PqUncompressed, [],
+                              a_config(), 1000)
+        Err(_) => test.assert(false)
+        Ok(p)  => test.assert(bytes.len(p) == 80)
+
+    test.case("a payload that runs past the body is a short range with the end it needed")
+    match pqread.page_payload(body, v1_header(200, 200, false, 0, 19), PqUncompressed, [], a_config(), 1000)
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            test.assert(pqfault.is_incomplete(f))
+            match f
+                PqRangeShort(want, got, _) =>
+                    test.assert(want == 219)
+                    test.assert(got == 99)
+                _                          => test.assert(false)
+
+    test.case("a payload that starts before the body is short too")
+    match pqread.page_payload(body, v1_header(80, 80, false, 0, 0 - 5), PqUncompressed, [], a_config(), 1000)
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(pqfault.is_incomplete(f))
+
+    test.case("a CRC that does not match is a failed codec step, and corrupt")
+    match pqread.page_payload(body, v1_header(80, 80, true, 1, 19), PqUncompressed, [], a_config(), 1000)
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            test.assert(pqfault.is_corrupt(f))
+            match f
+                PqCodecFailed(name, _, _) => test.assert(name == "CRC32")
+                _                         => test.assert(false)
+
+    test.case("a page larger than the caller's budget is refused before its buffer is allocated")
+    match pqread.page_payload(body, v1_header(80, 80, false, 0, 19), PqUncompressed, [], a_config(), 79)
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            match f
+                PqPageTooLarge(want, limit, _) =>
+                    test.assert(want == 80)
+                    test.assert(limit == 79)
+                _                              => test.assert(false)
+
+@test
+fn test_open_page_returns_the_page_its_levels_and_where_the_values_begin() [io]
+    let body = one_page_chunk()
+    let local = v1_header(80, 80, false, 0, 19)
+
+    test.case("a v1 page of a required column is all values, with no level streams")
+    match pqread.open_page(body, local, ten_values(), qty_chunk(0 - 1, 99), qty_column(), [], a_config(), 1000)
+        Err(_) => test.assert(false)
+        Ok(p)  =>
+            test.assert(bytes.len(p.0) == 80)
+            test.assert(p.1.has_definition == false)
+            test.assert(p.2.start == 0)
+            test.assert(p.2.len == 80)
+
+    test.case("a v1 page over the budget is refused")
+    match pqread.open_page(body, local, ten_values(), qty_chunk(0 - 1, 99), qty_column(), [], a_config(), 8)
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            match f
+                PqPageTooLarge(_, _, _) => test.assert(true)
+                _                       => test.assert(false)
+
+    test.case("a v2 page stored uncompressed is its two level streams followed by its values")
+    let v2 = PqPageHeader { kind: PqDataPageV2, compressed_size: 80, uncompressed_size: 80, crc: 0,
+                            has_crc: false, payload_at: 19, header_len: 19 }
+    let fields = PqDataPage { num_values: 10, num_non_null: 10, num_rows: 10, encoding: PqPlain,
+                              definition_encoding: PqRle, repetition_encoding: PqRle,
+                              definition_len: 0, repetition_len: 0, is_compressed: false,
+                              stats: nothing_claimed(), has_stats: false }
+    match pqread.open_page(body, v2, fields, qty_chunk(0 - 1, 99), qty_column(), [], a_config(), 1000)
+        Err(_) => test.assert(false)
+        Ok(p)  =>
+            test.assert(bytes.len(p.0) == 80)
+            test.assert(p.2.start == 0)
+            test.assert(p.2.len == 80)
+
+    test.case("level lengths longer than the payload are a wrong value count")
+    let long = PqDataPage { num_values: 10, num_non_null: 10, num_rows: 10, encoding: PqPlain,
+                            definition_encoding: PqRle, repetition_encoding: PqRle,
+                            definition_len: 70, repetition_len: 70, is_compressed: false,
+                            stats: nothing_claimed(), has_stats: false }
+    match pqread.open_page(body, v2, long, qty_chunk(0 - 1, 99), qty_column(), [], a_config(), 1000)
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            match f
+                PqValueCountWrong(want, got, _) =>
+                    test.assert(want == 80)
+                    test.assert(got == 140)
+                _                               => test.assert(false)
+
+    test.case("and a negative level length is the same refusal")
+    let negative = PqDataPage { num_values: 10, num_non_null: 10, num_rows: 10, encoding: PqPlain,
+                                definition_encoding: PqRle, repetition_encoding: PqRle,
+                                definition_len: 0 - 4, repetition_len: 0, is_compressed: false,
+                                stats: nothing_claimed(), has_stats: false }
+    match pqread.open_page(body, v2, negative, qty_chunk(0 - 1, 99), qty_column(), [], a_config(), 1000)
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(pqfault.is_corrupt(f))
+
+@test
+fn test_ranges_that_overlap_are_one_range_that_covers_both() [io]
+    test.case("a range wholly inside another does not shorten it")
+    let merged = pqread.coalesce([arrowbuf.buffer(0, 100), arrowbuf.buffer(10, 20)], 0)
+    test.assert(list.len(merged) == 1)
+    test.assert(merged[0].start == 0)
+    test.assert(merged[0].len == 100)
+
+    test.case("one that runs past the end of the first extends it")
+    let longer = pqread.coalesce([arrowbuf.buffer(0, 50), arrowbuf.buffer(40, 60)], 0)
+    test.assert(list.len(longer) == 1)
+    test.assert(longer[0].len == 100)

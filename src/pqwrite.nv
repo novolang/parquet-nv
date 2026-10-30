@@ -727,5 +727,6 @@ fn narrow_float(eight: Bytes) -> Bytes
     match pqencode.plain_float_at(eight, arrowbuf.buffer(0, 8), PqDouble, 0)
         Ok(v)  =>
             let _ = pqencode.plain_write_floats([v], PqFloat, var b)
+        // cov: skip — the span is eight bytes by construction, so plain_float_at cannot refuse it
         Err(_) => 0
     b.finish()

@@ -51,7 +51,7 @@ arrow-nv = "^0.1.0"
 #
 # Parquet's `GZIP` codec is a gzip stream per page, which is
 # `inflate.decompress(page, GzipWrapped)` and nothing else.  `core`.
-flate-nv = "^0.1.0"
+flate-nv = "^0.1.1"
 
 # zstd-nv, FOR THE `ZSTD` PAGE COMPRESSION.
 #

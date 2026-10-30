@@ -344,18 +344,15 @@ pub fn write_data_page_v1_header(d: PqDataPage, compressed_size: Int, uncompress
                                  var dst: Cursor) -> Result<Int, PqFault>
     var scratch = bytes.cursor_le(bytes.zeros(header_bound(PqDataPageV1, d.has_stats)))
     var w = pqthrift.writer()
-    w = pqmeta.w_i32(w, 1, 0, var scratch)!
-    w = pqmeta.w_i32(w, 2, uncompressed_size, var scratch)!
-    w = pqmeta.w_i32(w, 3, compressed_size, var scratch)!
+    w = pqmeta.w_i32_run(w, 1, [0, uncompressed_size, compressed_size], var scratch)!
     let (a, _) = pqthrift.write_field(w, 5, PqThriftStruct, var scratch)!
-    w = pqmeta.w_i32(a, 1, d.num_values, var scratch)!
-    w = pqmeta.w_i32(w, 2, pqencode.encoding_code(d.encoding), var scratch)!
-    w = pqmeta.w_i32(w, 3, pqencode.encoding_code(d.definition_encoding), var scratch)!
-    w = pqmeta.w_i32(w, 4, pqencode.encoding_code(d.repetition_encoding), var scratch)!
+    w = pqmeta.w_i32_run(a, 1, [d.num_values, pqencode.encoding_code(d.encoding),
+                         pqencode.encoding_code(d.definition_encoding),
+                         pqencode.encoding_code(d.repetition_encoding)],
+                         var scratch)!
     if d.has_stats
         w = pqmeta.write_stats_field(w, 5, d.stats, var scratch)!
-    let (b, _) = pqthrift.write_stop(w, var scratch)!
-    let (c, _) = pqthrift.write_stop(b, var scratch)!
+    close_header(w, var scratch)!
     emit(scratch, var dst)
 
 // A v2 data page header.
@@ -363,21 +360,15 @@ pub fn write_data_page_v2_header(d: PqDataPage, compressed_size: Int, uncompress
                                  var dst: Cursor) -> Result<Int, PqFault>
     var scratch = bytes.cursor_le(bytes.zeros(header_bound(PqDataPageV2, d.has_stats)))
     var w = pqthrift.writer()
-    w = pqmeta.w_i32(w, 1, 3, var scratch)!
-    w = pqmeta.w_i32(w, 2, uncompressed_size, var scratch)!
-    w = pqmeta.w_i32(w, 3, compressed_size, var scratch)!
+    w = pqmeta.w_i32_run(w, 1, [3, uncompressed_size, compressed_size], var scratch)!
     let (a, _) = pqthrift.write_field(w, 8, PqThriftStruct, var scratch)!
-    w = pqmeta.w_i32(a, 1, d.num_values, var scratch)!
-    w = pqmeta.w_i32(w, 2, d.num_values - d.num_non_null, var scratch)!
-    w = pqmeta.w_i32(w, 3, d.num_rows, var scratch)!
-    w = pqmeta.w_i32(w, 4, pqencode.encoding_code(d.encoding), var scratch)!
-    w = pqmeta.w_i32(w, 5, d.definition_len, var scratch)!
-    w = pqmeta.w_i32(w, 6, d.repetition_len, var scratch)!
+    w = pqmeta.w_i32_run(a, 1, [d.num_values, d.num_values - d.num_non_null, d.num_rows,
+                         pqencode.encoding_code(d.encoding), d.definition_len, d.repetition_len],
+                  var scratch)!
     w = pqmeta.w_bool(w, 7, d.is_compressed, var scratch)!
     if d.has_stats
         w = pqmeta.write_stats_field(w, 8, d.stats, var scratch)!
-    let (b, _) = pqthrift.write_stop(w, var scratch)!
-    let (c, _) = pqthrift.write_stop(b, var scratch)!
+    close_header(w, var scratch)!
     emit(scratch, var dst)
 
 // A dictionary page header.
@@ -385,15 +376,11 @@ pub fn write_dictionary_header(h: PqDictionaryHeader, compressed_size: Int, unco
                                var dst: Cursor) -> Result<Int, PqFault>
     var scratch = bytes.cursor_le(bytes.zeros(header_bound(PqDictionaryPage, false)))
     var w = pqthrift.writer()
-    w = pqmeta.w_i32(w, 1, 2, var scratch)!
-    w = pqmeta.w_i32(w, 2, uncompressed_size, var scratch)!
-    w = pqmeta.w_i32(w, 3, compressed_size, var scratch)!
+    w = pqmeta.w_i32_run(w, 1, [2, uncompressed_size, compressed_size], var scratch)!
     let (a, _) = pqthrift.write_field(w, 7, PqThriftStruct, var scratch)!
-    w = pqmeta.w_i32(a, 1, h.num_values, var scratch)!
-    w = pqmeta.w_i32(w, 2, pqencode.encoding_code(h.encoding), var scratch)!
+    w = pqmeta.w_i32_run(a, 1, [h.num_values, pqencode.encoding_code(h.encoding)], var scratch)!
     w = pqmeta.w_bool(w, 3, h.is_sorted, var scratch)!
-    let (b, _) = pqthrift.write_stop(w, var scratch)!
-    let (c, _) = pqthrift.write_stop(b, var scratch)!
+    close_header(w, var scratch)!
     emit(scratch, var dst)
 
 // An upper bound on a page header's size.
@@ -424,6 +411,12 @@ fn kind_of_code(code: Int) -> Result<PqPageKind, PqFault>
         2 => Ok(PqDictionaryPage)
         3 => Ok(PqDataPageV2)
         _ => Err(PqThriftBadType(code, pqfault.no_where()))
+
+// The two stop bytes that end a page header: the inner struct, then the outer.
+fn close_header(w: PqThriftWriter, var scratch: Cursor) -> Result<Unit, PqFault>
+    let (inner, _) = pqthrift.write_stop(w, var scratch)!
+    pqthrift.write_stop(inner, var scratch)!
+    Ok()
 
 // Copies the header built in `scratch` into the caller's cursor.
 fn emit(scratch: Cursor, var dst: Cursor) -> Result<Int, PqFault>

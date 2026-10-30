@@ -367,3 +367,118 @@ fn test_varint_lengths_are_seven_bits_per_byte() [io]
     test.assert_eq(pqthrift.zigzag_len(0 - 1), 1)
     test.assert_eq(pqthrift.zigzag_len(63), 1)
     test.assert_eq(pqthrift.zigzag_len(64), 2)
+
+@test
+fn test_every_wire_type_has_its_own_name() [io]
+    let kinds = [PqThriftBoolTrue, PqThriftBoolFalse, PqThriftI8, PqThriftI16, PqThriftI32, PqThriftI64,
+                 PqThriftDouble, PqThriftBinary, PqThriftList, PqThriftSet, PqThriftMap, PqThriftStruct,
+                 PqThriftStop]
+    let names = ["bool true", "bool false", "i8", "i16", "i32", "i64", "double", "binary", "list", "set",
+                 "map", "struct", "stop"]
+    for i in 0..list.len(kinds)
+        test.case("the name of type ${i} is ${names[i]}")
+        test.assert_eq(pqthrift.type_name(kinds[i]), names[i])
+
+@test
+fn test_an_empty_list_may_leave_its_element_type_as_zero() [io]
+    match pqthrift.read_list_header(hex("00"), start())
+        Err(_) => test.assert(false)
+        Ok(p)  =>
+            test.assert_eq(p.1.count, 0)
+            match p.1.element
+                PqThriftStop => test.assert(true)
+                _            => test.assert(false)
+
+@test
+fn test_a_list_count_that_wraps_negative_is_refused() [io]
+    // header f5 (count in a following varint, i32), then ten bytes of ones: -1 as an unsigned varint
+    match pqthrift.read_list_header(hex("f5ffffffffffffffffff01"), start())
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(pqfault.is_corrupt(f))
+
+@test
+fn test_a_struct_holding_a_boolean_list_and_a_map_of_booleans_is_stepped_over() [io]
+    // field 1 struct { field 1 list<bool>[true, false], field 2 map<i32, bool>{2: true} }, then stop
+    let src = hex("1c192101001b015102010000")
+    match pqthrift.read_field(src, start())
+        Err(_) => test.assert(false)
+        Ok(p)  =>
+            match pqthrift.skip_field(src, p.0, p.1.kind)
+                Err(_) => test.assert(false)
+                Ok(c)  => test.assert_eq(c.at, 11)
+
+// ── Round trips over a range of values ──────────────────────────────
+
+@test
+fn test_every_unsigned_varint_reads_back_as_written_in_the_length_it_predicts() [io]
+    let values = [0, 1, 127, 128, 255, 300, 16383, 16384, 2097151, 2097152, 2147483647, 1099511627776]
+    for v in values
+        test.case("varint ${v}")
+        var dst = room(16)
+        match pqthrift.write_varint(v, var dst)
+            Err(_) => test.assert(false)
+            Ok(n)  =>
+                test.assert_eq(n, pqthrift.varint_len(v))
+                match pqthrift.read_varint(dst.finish(), start())
+                    Err(_) => test.assert(false)
+                    Ok(p)  =>
+                        test.assert_eq(p.1, v)
+                        test.assert_eq(p.0.at, n)
+
+@test
+fn test_every_signed_value_reads_back_as_written_through_zigzag() [io]
+    let values = [0, 1, 0 - 1, 2, 0 - 2, 63, 0 - 64, 64, 0 - 65, 2147483647, 0 - 2147483648, 4611686018427387903]
+    for v in values
+        test.case("zigzag ${v}")
+        var dst = room(16)
+        match pqthrift.write_zigzag(v, var dst)
+            Err(_) => test.assert(false)
+            Ok(n)  =>
+                test.assert_eq(n, pqthrift.zigzag_len(v))
+                match pqthrift.read_zigzag(dst.finish(), start())
+                    Err(_) => test.assert(false)
+                    Ok(p)  => test.assert_eq(p.1, v)
+
+@test
+fn test_every_list_count_reads_back_as_written_in_the_short_or_long_form() [io]
+    for count in [0, 1, 14, 15, 16, 127, 128, 100000]
+        test.case("a list of ${count} i32")
+        var dst = room(16)
+        match pqthrift.write_list_header(PqThriftI32, count, var dst)
+            Err(_) => test.assert(false)
+            Ok(n)  =>
+                match pqthrift.read_list_header(dst.finish(), start())
+                    Err(_) => test.assert(false)
+                    Ok(p)  =>
+                        test.assert_eq(p.1.count, count)
+                        test.assert_eq(p.0.at, n)
+                        match p.1.element
+                            PqThriftI32 => test.assert(true)
+                            _           => test.assert(false)
+
+@test
+fn test_every_field_id_reads_back_as_written_whether_its_delta_fits_a_nibble_or_not() [io]
+    var dst = room(64)
+    var w = fresh_writer()
+    let ids = [1, 2, 17, 18, 100, 101, 300]
+    for id in ids
+        match pqthrift.write_field(w, id, PqThriftI32, var dst)
+            Err(_) => test.assert(false)
+            Ok(p)  =>
+                w = p.0
+                match pqthrift.write_zigzag(id, var dst)
+                    Ok(_)  => test.assert(true)
+                    Err(_) => test.assert(false)
+    let src = dst.finish()
+    var cur = start()
+    for id in ids
+        test.case("field ${id}")
+        match pqthrift.read_field(src, cur)
+            Err(_) => test.assert(false)
+            Ok(p)  =>
+                test.assert_eq(p.1.id, id)
+                match pqthrift.read_zigzag(src, p.0)
+                    Err(_) => test.assert(false)
+                    Ok(q)  =>
+                        test.assert_eq(q.1, id)
+                        cur = q.0

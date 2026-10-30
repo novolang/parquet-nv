@@ -482,6 +482,7 @@ pub fn read_all<S: PqSource[e]>(src: S, r: PqReader) -> Result<[PqEvent], PqFaul
                 let next = supply(cur, at, body)!
                 cur = next.reader
                 for e in next.events
+                    // cov: skip — supplying the tail yields no events
                     list.push(events, e)
             PqWantRange(at, len, _) =>
                 let body = fetch(src, at, len)!
@@ -489,6 +490,7 @@ pub fn read_all<S: PqSource[e]>(src: S, r: PqReader) -> Result<[PqEvent], PqFaul
                 cur = next.reader
                 for e in next.events
                     list.push(events, e)
+            // cov: skip — next_request never answers PqWantRanges, so the batch form is for a host that builds its own request
             PqWantRanges(ranges, _) =>
                 var bodies: [Bytes] = []
                 for rg in ranges
@@ -518,9 +520,6 @@ fn next_request(r: PqReader) -> PqRequest
     if list.len(r.queue) == 0
         return PqDone
     r.queue[0]
-
-fn rest_of(xs: [PqRequest]) -> [PqRequest]
-    xs[1:list.len(xs)]
 
 fn supply_footer(r: PqReader, body: Bytes, len: Int) -> Result<PqStep, PqFault>
     let meta = pqmeta.read_footer(body, 0, len)!

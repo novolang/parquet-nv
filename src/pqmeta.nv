@@ -723,6 +723,7 @@ fn converted_of_code(code: Int) -> PqConverted
 
 fn converted_code(c: PqConverted) -> Int
     match c
+        // cov: skip — w_element writes a converted type only when it is not PqConvNone
         PqConvNone            => 0 - 1
         PqConvUtf8            => 0
         PqConvMap             => 1
@@ -1347,9 +1348,11 @@ fn order(a: Int, b: Int) -> Int
 
 fn order_float(x: Result<Float, PqFault>, y: Result<Float, PqFault>) -> Int
     match x
+        // cov: skip — compare checks both widths first, so plain_float_at always succeeds
         Err(_) => 0 - 2
         Ok(a)  =>
             match y
+                // cov: skip — same as above, for the second operand
                 Err(_) => 0 - 2
                 Ok(b)  =>
                     if a != a or b != b
@@ -1436,6 +1439,22 @@ fn w_i64(w: PqThriftWriter, id: Int, v: Int, var dst: Cursor) -> Result<PqThrift
     pqthrift.write_zigzag(v, var dst)!
     Ok(w1)
 
+// `i32` fields with consecutive ids from `first`, one per value.
+pub fn w_i32_run(w: PqThriftWriter, first: Int, values: [Int],
+                 var dst: Cursor) -> Result<PqThriftWriter, PqFault>
+    var cur = w
+    for i in 0..list.len(values)
+        cur = w_i32(cur, first + i, values[i], var dst)!
+    Ok(cur)
+
+// `i64` fields with consecutive ids from `first`, one per value.
+fn w_i64_run(w: PqThriftWriter, first: Int, values: [Int],
+             var dst: Cursor) -> Result<PqThriftWriter, PqFault>
+    var cur = w
+    for i in 0..list.len(values)
+        cur = w_i64(cur, first + i, values[i], var dst)!
+    Ok(cur)
+
 fn w_str(w: PqThriftWriter, id: Int, v: Str, var dst: Cursor) -> Result<PqThriftWriter, PqFault>
     w_bin(w, id, bytes.from_str(v), var dst)
 
@@ -1476,8 +1495,7 @@ fn w_element(w0: PqThriftWriter, e: PqSchemaElement, children: Int, is_root: Boo
         match e.physical
             PqFixedLenByteArray =>
                 w = w_i32(w, 2, e.type_length, var dst)!
-            _                   =>
-                w = w
+            _                   => 0
     if not is_root
         w = w_i32(w, 3, repetition_code(e.repetition), var dst)!
     w = w_str(w, 4, e.name, var dst)!
@@ -1487,10 +1505,8 @@ fn w_element(w0: PqThriftWriter, e: PqSchemaElement, children: Int, is_root: Boo
         w = w_i32(w, 6, converted_code(e.converted), var dst)!
     match e.logical
         PqLogDecimal(p, s) =>
-            w = w_i32(w, 7, s, var dst)!
-            w = w_i32(w, 8, p, var dst)!
-        _                  =>
-            w = w
+            w = w_i32_run(w, 7, [s, p], var dst)!
+        _                  => 0
     if e.field_id >= 0
         w = w_i32(w, 9, e.field_id, var dst)!
     w = w_logical(w, e.logical, var dst)!
@@ -1524,8 +1540,7 @@ fn w_logical(w: PqThriftWriter, l: PqLogical, var dst: Cursor) -> Result<PqThrif
             x = w_empty(x, 4, var dst)!
         PqLogDecimal(p, s)          =>
             let (a, _) = pqthrift.write_field(x, 5, PqThriftStruct, var dst)!
-            let b = w_i32(a, 1, s, var dst)!
-            let c = w_i32(b, 2, p, var dst)!
+            let c = w_i32_run(a, 1, [s, p], var dst)!
             let (d, _) = pqthrift.write_stop(c, var dst)!
             x = d
         PqLogDate                   =>
@@ -1551,8 +1566,8 @@ fn w_logical(w: PqThriftWriter, l: PqLogical, var dst: Cursor) -> Result<PqThrif
             x = w_empty(x, 14, var dst)!
         PqLogFloat16                =>
             x = w_empty(x, 15, var dst)!
-        PqLogNone                   =>
-            x = x
+        // cov: skip — w_logical returns before this match when the annotation is PqLogNone
+        PqLogNone                   => 0
     let (done, _) = pqthrift.write_stop(x, var dst)!
     Ok(done)
 
@@ -1579,8 +1594,7 @@ fn w_row_group(w0: PqThriftWriter, g: PqRowGroup,
     var w = w_list(w0, 1, PqThriftStruct, list.len(g.columns), var dst)!
     for c in g.columns
         w = w_column_chunk(pqthrift.begin_struct(w), c, var dst)!
-    w = w_i64(w, 2, g.total_byte_size, var dst)!
-    w = w_i64(w, 3, g.num_rows, var dst)!
+    w = w_i64_run(w, 2, [g.total_byte_size, g.num_rows], var dst)!
     if g.file_offset >= 0
         w = w_i64(w, 5, g.file_offset, var dst)!
     if g.ordinal >= 0
@@ -1603,9 +1617,7 @@ fn w_column_chunk(w0: PqThriftWriter, c: PqColumnChunk,
     for s in segments
         pqthrift.write_binary(bytes.from_str(s), var dst)!
     w = w_i32(w, 4, codec_code(c.codec), var dst)!
-    w = w_i64(w, 5, c.num_values, var dst)!
-    w = w_i64(w, 6, c.total_uncompressed_size, var dst)!
-    w = w_i64(w, 7, c.total_compressed_size, var dst)!
+    w = w_i64_run(w, 5, [c.num_values, c.total_uncompressed_size, c.total_compressed_size], var dst)!
     w = w_i64(w, 9, c.data_page_offset, var dst)!
     if c.dictionary_page_offset >= 0
         w = w_i64(w, 11, c.dictionary_page_offset, var dst)!

@@ -7,7 +7,7 @@ with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
 ## 0.1.0 — 2026-10-29
 
-The first release with bodies.  Every function declared in 0.0.x is implemented, and every one is checked against pyarrow 26.0.0 in both directions: files pyarrow wrote read back here, and files written here read back in pyarrow, across `UNCOMPRESSED`, `GZIP`, `ZSTD` and `LZ4_RAW`, both data page versions, and the `PLAIN`, dictionary, `DELTA_BINARY_PACKED`, `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`, `BYTE_STREAM_SPLIT` and `RLE` encodings.  The dependencies move to flate-nv, zstd-nv and lz4-nv `^0.1.0`.  The package needs Novo 0.21.1 or later and, until flate-nv publishes a release that renames its private `Cursor` struct, a closure without flate-nv 0.1.0 (see the filing `bugs/pkg/a-dependency-that-declares-a-private-cursor-struct-removes-std-bytes-cursor-from-every-package-beside-it.md`).
+The first release with bodies.  Every function declared in 0.0.x is implemented, and every one is checked against pyarrow 26.0.0 in both directions: files pyarrow wrote read back here, and files written here read back in pyarrow, across `UNCOMPRESSED`, `GZIP`, `ZSTD` and `LZ4_RAW`, both data page versions, and the `PLAIN`, dictionary, `DELTA_BINARY_PACKED`, `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`, `BYTE_STREAM_SPLIT` and `RLE` encodings.  The dependencies move to flate-nv `^0.1.1`, zstd-nv `^0.1.0` and lz4-nv `^0.1.0`; flate-nv 0.1.1 is the release that renames its private `Cursor` struct, so the package builds beside `std.bytes.Cursor`.  The package needs Novo 0.21.1 or later.
 
 Breaking changes to the interface, each one made because a signature could not be implemented as it stood:
 
@@ -20,7 +20,7 @@ Breaking changes to the interface, each one made because a signature could not b
 - `writable_codecs` includes `LZ4_RAW`, and `writable_encodings` is `PLAIN`, `RLE_DICTIONARY` and `RLE`.
 - `stats_are_trustworthy` is false when no bound is present.
 
-Added: `pqthrift.begin_struct`, `pqmeta.write_footer`, `.footer_size_bound`, `.codec_code`, `.read_stats`, `.write_stats_field`, `.with_bounds`, `.with_bounds_exact`, `.with_bounds_partial`, `pqcomp.decompress_with`, `.compress_with` (the configuration as an argument), `pqread.open_page`, `.page_payload`, `.empty_meta`, `pqlevel.levels_end`, `pqencode.run_values`.
+Added: `pqthrift.begin_struct`, `pqmeta.write_footer`, `.footer_size_bound`, `.codec_code`, `.read_stats`, `.write_stats_field`, `.with_bounds`, `.with_bounds_exact`, `.with_bounds_partial`, `pqcomp.decompress_with`, `.compress_with` (the configuration as an argument), `pqread.open_page`, `.page_payload`, `.empty_meta`, `pqlevel.levels_end`, `pqencode.run_values`, `pqmeta.w_i32_run`.
 
 Read from real files: a chunk with no data page may carry data offset 0 beside a real dictionary offset, and an empty list may carry element type 0.
 

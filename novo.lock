@@ -24,9 +24,9 @@ hash = "c81b54f47ee0efd44548a81c1427880e4a001e3133333b268b8d331ccd480e42"
 [flate-nv]
 source = "registry"
 url = "https://registry.novo-lang.org"
-req = "^0.1.0"
-version = "0.1.0"
-hash = "819c661d01f51e8c7174485d8e1c5903f8078115353390b657f4fe888b262c94"
+req = "^0.1.1"
+version = "0.1.1"
+hash = "58bd037916a594b9c8ed66ac225c94523381b1b889a0aafb6c9cf639f8780f97"
 
 [lz4-nv]
 source = "registry"

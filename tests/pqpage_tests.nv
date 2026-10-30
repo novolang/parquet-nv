@@ -17,6 +17,7 @@
 use std.test
 use std.list
 use pqpage
+use pqfault
 use arrowbuf
 use pqencode
 use pqmeta
@@ -237,3 +238,202 @@ fn test_a_written_dictionary_header_counts_its_entries() [io]
 fn test_a_header_with_statistics_needs_more_room_than_one_without() [io]
     test.assert(pqpage.header_bound(PqDataPageV1, true)
                 > pqpage.header_bound(PqDataPageV1, false))
+
+// ── Refusals and the odd shapes ─────────────────────────────────────
+
+fn plain_header(kind: PqPageKind) -> PqPageHeader
+    PqPageHeader { kind: kind, compressed_size: 100, uncompressed_size: 200, crc: 0, has_crc: false,
+                   payload_at: 64, header_len: 20 }
+
+@test
+fn test_a_header_read_from_outside_the_file_is_refused() [io]
+    match pqpage.read_header(v1_file(), 0 - 1)
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(pqfault.is_incomplete(f))
+    match pqpage.read_header(v1_file(), 1000)
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(pqfault.is_incomplete(f))
+
+@test
+fn test_a_header_may_carry_a_crc_and_fields_this_reader_does_not_know() [io]
+    // type 0, 100, 60, crc 1, an unknown field 6, stop
+    match pqpage.read_header(hex("1500" + "15c801" + "1578" + "1502" + "2500" + "00"), 0)
+        Err(_) => test.assert(false)
+        Ok(h)  =>
+            test.assert(h.has_crc)
+            test.assert_eq(h.crc, 1)
+            test.assert_eq(h.compressed_size, 60)
+
+@test
+fn test_a_header_without_a_type_or_with_negative_sizes_or_a_bad_type_is_refused() [io]
+    test.case("no type field")
+    match pqpage.read_header(hex("25c801" + "1578" + "00"), 0)
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(pqfault.is_corrupt(f))
+
+    test.case("a negative uncompressed size")
+    match pqpage.read_header(hex("1500" + "1501" + "1578" + "00"), 0)
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(pqfault.is_corrupt(f))
+
+    test.case("a negative compressed size")
+    match pqpage.read_header(hex("1500" + "15c801" + "1501" + "00"), 0)
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(pqfault.is_corrupt(f))
+
+    test.case("a page type nobody defined")
+    match pqpage.read_header(hex("150e" + "15c801" + "1578" + "00"), 0)
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(pqfault.is_corrupt(f))
+
+    test.case("type 1 is an index page, which reads as a header and has no data page header")
+    match pqpage.read_header(hex("1502" + "1500" + "1500" + "00"), 0)
+        Err(_) => test.assert(false)
+        Ok(h)  =>
+            match h.kind
+                PqIndexPage => test.assert(true)
+                _           => test.assert(false)
+            match pqpage.read_data_page(hex("1502" + "1500" + "1500" + "00"), h)
+                Ok(_)  => test.assert(false)
+                Err(f) => test.assert(pqfault.is_corrupt(f))
+
+@test
+fn test_a_data_page_header_that_is_not_there_is_refused() [io]
+    // a v1 header with a crc and no data page header
+    let src = hex("1500" + "15c801" + "1578" + "1502" + "00")
+    match pqpage.read_header(src, 0)
+        Err(_) => test.assert(false)
+        Ok(h)  =>
+            match pqpage.read_data_page(src, h)
+                Ok(_)  => test.assert(false)
+                Err(f) => test.assert(pqfault.is_corrupt(f))
+
+@test
+fn test_a_dictionary_header_that_is_not_there_is_refused() [io]
+    match pqpage.read_header(v1_file(), 4)
+        Err(_) => test.assert(false)
+        Ok(h)  =>
+            match pqpage.read_dictionary_header(v1_file(), h)
+                Ok(_)  => test.assert(false)
+                Err(f) => test.assert(pqfault.is_corrupt(f))
+
+@test
+fn test_a_dictionary_header_skips_the_fields_it_does_not_know() [io]
+    let src = hex("1504" + "1550" + "1550" + "4c" + "150a" + "1500" + "11" + "1500" + "00" + "00")
+    match pqpage.read_header(src, 0)
+        Err(_) => test.assert(false)
+        Ok(h)  =>
+            match pqpage.read_dictionary_header(src, h)
+                Err(_) => test.assert(false)
+                Ok(d)  =>
+                    test.assert_eq(d.num_values, 5)
+                    test.assert(d.is_sorted)
+
+@test
+fn test_the_data_page_headers_skip_the_fields_they_do_not_know() [io]
+    test.case("v1")
+    let v1 = hex("1500" + "15c801" + "1578" + "2c" + "1514" + "1500" + "1506" + "1506" + "2500" + "00" + "00")
+    match pqpage.read_header(v1, 0)
+        Err(_) => test.assert(false)
+        Ok(h)  =>
+            match pqpage.read_data_page(v1, h)
+                Err(_) => test.assert(false)
+                Ok(d)  => test.assert_eq(d.num_values, 10)
+
+    test.case("v2")
+    let v2 = hex("1506" + "15c801" + "1578" + "5c" + "1514" + "1504" + "1508" + "1500" + "150c" + "1508"
+                 + "11" + "2500" + "00" + "00")
+    match pqpage.read_header(v2, 0)
+        Err(_) => test.assert(false)
+        Ok(h)  =>
+            match pqpage.read_data_page(v2, h)
+                Err(_) => test.assert(false)
+                Ok(d)  =>
+                    test.assert_eq(d.num_values, 10)
+                    test.assert_eq(d.num_non_null, 8)
+                    test.assert_eq(d.num_rows, 4)
+                    test.assert_eq(d.definition_len, 6)
+                    test.assert_eq(d.repetition_len, 4)
+                    test.assert(d.is_compressed)
+
+@test
+fn test_a_payload_is_compressed_by_the_chunk_codec_unless_a_v2_page_says_otherwise() [io]
+    test.case("an uncompressed chunk compresses nothing")
+    test.assert(pqpage.payload_is_compressed(plain_header(PqDataPageV1), v1_fields(), PqUncompressed) == false)
+    test.case("a v1 page follows the chunk codec")
+    test.assert(pqpage.payload_is_compressed(plain_header(PqDataPageV1), v1_fields(), PqZstd))
+    test.case("a v2 page follows its own flag")
+    test.assert(pqpage.payload_is_compressed(plain_header(PqDataPageV2), v2_fields(), PqZstd))
+
+@test
+fn test_a_crc_over_a_range_outside_the_file_does_not_match() [io]
+    let past = PqPageHeader { kind: PqDataPageV1, compressed_size: 30, uncompressed_size: 3,
+                              crc: 1, has_crc: true, payload_at: 0, header_len: 0 }
+    test.assert(pqpage.crc_matches(bytes.from_str("abc"), past) == false)
+
+@test
+fn test_check_page_names_each_contradiction_in_a_header() [io]
+    test.case("negative sizes")
+    let negative = PqPageHeader { kind: PqDataPageV1, compressed_size: 0 - 1, uncompressed_size: 5, crc: 0,
+                                  has_crc: false, payload_at: 0, header_len: 0 }
+    test.assert(list.len(pqpage.check_page(negative, v1_fields(), qty(), 1048576)) > 0)
+
+    test.case("a dictionary page and an index page are checked for their sizes only")
+    test.assert_eq(list.len(pqpage.check_page(plain_header(PqDictionaryPage), v1_fields(), qty(), 1048576)), 0)
+    test.assert_eq(list.len(pqpage.check_page(plain_header(PqIndexPage), v1_fields(), qty(), 1048576)), 0)
+
+    test.case("a negative value count and negative level lengths")
+    let bad = PqDataPage { num_values: 0 - 1, num_non_null: 0 - 1, num_rows: 0 - 1, encoding: PqPlain,
+                           definition_encoding: PqRle, repetition_encoding: PqRle, definition_len: 0 - 1,
+                           repetition_len: 0, is_compressed: true, stats: nothing_claimed(), has_stats: false }
+    test.assert_eq(list.len(pqpage.check_page(plain_header(PqDataPageV1), bad, qty(), 1048576)), 2)
+
+    test.case("a v2 page whose levels are longer than the page, and more non-null than values")
+    let long = PqDataPage { num_values: 10, num_non_null: 12, num_rows: 4, encoding: PqPlain,
+                            definition_encoding: PqRle, repetition_encoding: PqRle, definition_len: 90,
+                            repetition_len: 20, is_compressed: true, stats: nothing_claimed(), has_stats: false }
+    test.assert_eq(list.len(pqpage.check_page(plain_header(PqDataPageV2), long, qty(), 1048576)), 2)
+
+@test
+fn test_headers_with_statistics_are_written_and_read_back() [io]
+    let with_stats = PqDataPage { num_values: 10, num_non_null: 8, num_rows: 4, encoding: PqPlain,
+                                  definition_encoding: PqRle, repetition_encoding: PqRle, definition_len: 6,
+                                  repetition_len: 4, is_compressed: true, stats: nothing_claimed(),
+                                  has_stats: true }
+
+    test.case("v1")
+    var a = room(256)
+    match pqpage.write_data_page_v1_header(with_stats, 60, 100, var a)
+        Err(_) => test.assert(false)
+        Ok(n)  =>
+            let src = a.finish()
+            match pqpage.read_header(src, 0)
+                Err(_) => test.assert(false)
+                Ok(h)  =>
+                    match pqpage.read_data_page(src, h)
+                        Err(_) => test.assert(false)
+                        Ok(d)  => test.assert(d.has_stats)
+
+    test.case("v2")
+    var b = room(256)
+    match pqpage.write_data_page_v2_header(with_stats, 100, 200, var b)
+        Err(_) => test.assert(false)
+        Ok(n)  =>
+            let src = b.finish()
+            match pqpage.read_header(src, 0)
+                Err(_) => test.assert(false)
+                Ok(h)  =>
+                    match pqpage.read_data_page(src, h)
+                        Err(_) => test.assert(false)
+                        Ok(d)  => test.assert(d.has_stats)
+
+@test
+fn test_a_header_written_into_too_little_room_is_refused() [io]
+    var tiny = room(2)
+    match pqpage.write_data_page_v1_header(v1_fields(), 60, 100, var tiny)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+@test
+fn test_every_page_kind_has_a_header_bound() [io]
+    test.assert_eq(pqpage.header_bound(PqIndexPage, false), 24)

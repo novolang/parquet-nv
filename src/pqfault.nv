@@ -395,6 +395,3 @@ fn with_where(f: PqFault, w: PqWhere) -> PqFault
         PqArrowRefused(reason, _)                   => PqArrowRefused(reason, w)
         PqNoSuchColumn(path, _)                     => PqNoSuchColumn(path, w)
         PqNoSuchRowGroup(index, count, _)           => PqNoSuchRowGroup(index, count, w)
-
-fn probe_cursor() -> Cursor
-    bytes.cursor_le(bytes.zeros(1))

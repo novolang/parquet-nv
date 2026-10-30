@@ -170,3 +170,88 @@ fn test_a_page_the_codec_did_not_shrink_is_stored_raw() [io]
 
     test.case("a page that shrank is stored compressed")
     test.assert(pqcomp.should_store_raw(300, 1000) == false)
+
+// A stand-in codec that says the payload is malformed.
+fn refuses_payload(src: Bytes, at: Int, len: Int) -> Int
+    -1
+
+// A stand-in codec that claims a size other than the page header's.
+fn claims_one_more(src: Bytes, at: Int, len: Int) -> Int
+    len + 1
+
+@test
+fn test_a_supplied_decompressor_that_refuses_or_misreports_is_a_fault() [io]
+    let src = bytes.from_str("abcd")
+
+    test.case("a supplied decompressor that finds the payload malformed is a codec failure")
+    var refuse = room(8)
+    match pqcomp.decompress_into(src, arrowbuf.buffer(0, 4), PqSnappy, 4,
+                                 [pqcomp.decompressor(PqSnappy, refuses_payload, same_bytes)], var refuse)
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            match f
+                PqCodecFailed(_, _, _) => test.assert(true)
+                _                      => test.assert(false)
+
+    test.case("one that sizes the payload differently from the page header is a size fault")
+    var wrong = room(8)
+    match pqcomp.decompress_into(src, arrowbuf.buffer(0, 4), PqSnappy, 4,
+                                 [pqcomp.decompressor(PqSnappy, claims_one_more, same_bytes)], var wrong)
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            match f
+                PqDecompressedSizeWrong(_, _, _) => test.assert(true)
+                _                                => test.assert(false)
+
+@test
+fn test_a_zstd_level_outside_the_range_is_refused_when_compressing() [io]
+    let src = bytes.from_str("abcdabcd")
+    var dst = room(64)
+    let cfg = PqCodecConfig { gzip_format: GzipWrapped, zstd_window_limit: 1048576, zstd_level: 99 }
+    match pqcomp.compress_with(cfg, src, 0, 8, PqZstd, var dst)
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            match f
+                PqCodecFailed(_, _, _) => test.assert(true)
+                _                      => test.assert(false)
+
+@test
+fn test_each_writable_codec_compresses_a_page_that_decompresses_to_the_same_bytes() [io]
+    let page = bytes.from_str(str.repeat("parquet page body 0123456789 ", 40))
+    let size = bytes.len(page)
+    for codec in pqcomp.writable_codecs()
+        test.case("codec ${pqmeta.codec_name(codec)}")
+        var packed = room(size + 256)
+        match pqcomp.compress_into(page, 0, size, codec, var packed)
+            Err(_) => test.assert(false)
+            Ok(n)  =>
+                let stream = packed.finish()
+                var plain = room(size)
+                match pqcomp.decompress_into(stream, arrowbuf.buffer(0, n), codec, size, nothing_supplied(), var plain)
+                    Err(_) => test.assert(false)
+                    Ok(m)  =>
+                        test.assert_eq(m, size)
+                        test.assert(bytes.slice(plain.finish(), 0, size) == page)
+                match pqcomp.decompress(stream, arrowbuf.buffer(0, n), codec, size, size, nothing_supplied())
+                    Err(_) => test.assert(false)
+                    Ok(b)  => test.assert(b == page)
+
+@test
+fn test_a_stream_that_decompresses_to_another_size_than_the_header_says_is_refused() [io]
+    let page = bytes.from_str(str.repeat("0123456789", 30))
+    let size = bytes.len(page)
+    var packed = room(size + 256)
+    match pqcomp.compress_into(page, 0, size, PqZstd, var packed)
+        Err(_) => test.assert(false)
+        Ok(n)  =>
+            let stream = packed.finish()
+            match pqcomp.decompress(stream, arrowbuf.buffer(0, n), PqZstd, size + 1, size + 1, nothing_supplied())
+                Ok(_)  => test.assert(false)
+                Err(_) => test.assert(true)
+
+@test
+fn test_a_compression_range_outside_the_source_is_refused() [io]
+    var dst = room(64)
+    match pqcomp.compress_into(bytes.from_str("abc"), 2, 5, PqGzip, var dst)
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(pqfault.is_incomplete(f))

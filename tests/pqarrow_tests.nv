@@ -20,7 +20,9 @@ use arrowcol
 use arrowbuf
 use pqcomp
 use pqencode
+use pqfault
 use pqlevel
+use pqpage
 use pqmeta
 use pqtype
 use pqwrite
@@ -360,3 +362,644 @@ fn test_a_writer_stores_the_arrow_schema_text_it_was_given() [io]
     test.assert_eq(list.len(w.key_value_metadata), 1)
     test.assert_eq(w.key_value_metadata[0].key, "ARROW:schema")
     test.assert_eq(w.key_value_metadata[0].value, "/////w==")
+
+// ── Round trips: an Arrow array written as a chunk and read back ────
+
+// A leaf column for the round trips: `max_definition` 1 is an optional
+// column, 0 a required one.
+fn leaf_column(name: Str, physical: PqPhysical, width: Int, logical: PqLogical,
+               max_definition: Int) -> PqColumn
+    PqColumn { path: name, segments: [name], physical: physical, type_length: width,
+               logical: logical, max_definition_level: max_definition,
+               max_repetition_level: 0, repeated_at: [] }
+
+// An array written with `array_to_chunk` and decoded again with
+// `chunk_to_array`; answers the decoded array and the body it points into.
+fn round_trip(body: Bytes, a: arrowcol.ArrowArray,
+              col: PqColumn) -> Result<(arrowcol.ArrowArray, Bytes), PqFault>
+    var s = room(8192)
+    var d = room(8192)
+    let buf = pqwrite.page_buf()
+    let (w, n) = pqarrow.array_to_chunk(qty_writer(), body, a, col, 0, buf, var s, var d)!
+    d.seek(0)
+    let pages = d.bytes(n)
+    var out = room(8192)
+    let (b, used) = pqarrow.chunk_to_array(pages, 4, w.open_chunks[0], col, [], a_config(), var out)!
+    out.seek(0)
+    Ok((b, out.bytes(used)))
+
+// Element readers that answer a default where arrow-nv refuses; each
+// test asserts the value, so a refusal fails it.
+fn int_of(body: Bytes, a: arrowcol.ArrowArray, i: Int) -> Int
+    match arrowcol.int_at(body, a, i)
+        Ok(v)  => v
+        Err(_) => 0 - 1000000
+
+fn float_of(body: Bytes, a: arrowcol.ArrowArray, i: Int) -> Float
+    match arrowcol.float_at(body, a, i)
+        Ok(v)  => v
+        Err(_) => 0.0 - 1000000.0
+
+fn bool_of(body: Bytes, a: arrowcol.ArrowArray, i: Int) -> Bool
+    match arrowcol.bool_at(body, a, i)
+        Ok(v)  => v
+        Err(_) => false
+
+fn valid_of(body: Bytes, a: arrowcol.ArrowArray, i: Int) -> Bool
+    match arrowcol.is_valid(body, a, i)
+        Ok(v)  => v
+        Err(_) => true
+
+// A validity bitmap byte (slots 0 and 2 valid) padded to eight bytes.
+fn valid_0_and_2() -> Bytes
+    hex("05" + "00000000000000")
+
+@test
+fn test_an_int32_column_with_a_null_survives_a_round_trip() [io]
+    // validity 1 0 1, then the values 7, 0, -9 as little-endian INT32
+    let body = bytes.concat([valid_0_and_2(), hex("07000000" + "00000000" + "f7ffffff")])
+    let a = arrowcol.array(ArrowInt32, 3, 1, [arrowbuf.buffer(0, 1), arrowbuf.buffer(8, 12)])
+    let col = leaf_column("v", PqInt32, 0, PqLogNone, 1)
+
+    match round_trip(body, a, col)
+        Err(_) => test.assert(false)
+        Ok(p)  =>
+            test.assert_eq(p.0.length, 3)
+            test.assert_eq(p.0.null_count, 1)
+            test.assert_eq(int_of(p.1, p.0, 0), 7)
+            test.assert_eq(valid_of(p.1, p.0, 1), false)
+            test.assert_eq(int_of(p.1, p.0, 2), 0 - 9)
+
+@test
+fn test_a_float32_column_survives_a_round_trip() [io]
+    // 1.5 and -2.0 as little-endian binary32
+    let body = hex("0000c03f" + "000000c0")
+    let a = arrowcol.array(ArrowFloat32, 2, 0, [arrowbuf.no_buffer(), arrowbuf.buffer(0, 8)])
+    let col = leaf_column("v", PqFloat, 0, PqLogNone, 0)
+
+    match round_trip(body, a, col)
+        Err(_) => test.assert(false)
+        Ok(p)  =>
+            test.assert_eq(float_of(p.1, p.0, 0), 1.5)
+            test.assert_eq(float_of(p.1, p.0, 1), 0.0 - 2.0)
+
+@test
+fn test_a_bool_column_survives_a_round_trip() [io]
+    // true, false, true as bits 1 0 1
+    let body = hex("05")
+    let a = arrowcol.array(ArrowBool, 3, 0, [arrowbuf.no_buffer(), arrowbuf.buffer(0, 1)])
+    let col = leaf_column("v", PqBoolean, 0, PqLogNone, 0)
+
+    match round_trip(body, a, col)
+        Err(_) => test.assert(false)
+        Ok(p)  =>
+            test.assert_eq(bool_of(p.1, p.0, 0), true)
+            test.assert_eq(bool_of(p.1, p.0, 1), false)
+            test.assert_eq(bool_of(p.1, p.0, 2), true)
+
+@test
+fn test_a_binary_column_with_a_null_keeps_the_null_and_the_values() [io]
+    // validity 1 0 1; offsets 0, 2, 2, 3; values "ab" and "c"
+    let body = bytes.concat([valid_0_and_2(), hex("00000000" + "02000000" + "02000000" + "03000000"),
+                             hex("616263")])
+    let a = arrowcol.array(ArrowBinary, 3, 1, [arrowbuf.buffer(0, 1), arrowbuf.buffer(8, 16),
+                                               arrowbuf.buffer(24, 3)])
+    let col = leaf_column("v", PqByteArray, 0, PqLogNone, 1)
+
+    match round_trip(body, a, col)
+        Err(_) => test.assert(false)
+        Ok(p)  =>
+            test.assert_eq(p.0.null_count, 1)
+            match arrowcol.span_at(p.1, p.0, 0)
+                Ok(s)  => test.assert_eq(s.len, 2)
+                Err(_) => test.assert(false)
+            match arrowcol.span_at(p.1, p.0, 1)
+                Ok(s)  => test.assert_eq(s.len, 0)
+                Err(_) => test.assert(false)
+
+@test
+fn test_a_fixed_size_binary_column_with_a_null_keeps_its_width() [io]
+    // validity 1 0 1; the values 01 02 03 and 04 05 06 (the null slot is not written)
+    let body = bytes.concat([valid_0_and_2(), hex("010203" + "000000" + "040506")])
+    let a = arrowcol.array(ArrowFixedSizeBinary(3), 3, 1, [arrowbuf.buffer(0, 1), arrowbuf.buffer(8, 9)])
+    let col = leaf_column("v", PqFixedLenByteArray, 3, PqLogNone, 1)
+
+    match round_trip(body, a, col)
+        Err(_) => test.assert(false)
+        Ok(p)  =>
+            test.assert_eq(p.0.null_count, 1)
+            match arrowcol.span_at(p.1, p.0, 2)
+                Ok(s)  => test.assert_eq(bytes.to_hex(bytes.slice(p.1, s.start, s.start + s.len)), "040506")
+                Err(_) => test.assert(false)
+            match arrowcol.span_at(p.1, p.0, 1)
+                Ok(s)  => test.assert_eq(s.len, 3)
+                Err(_) => test.assert(false)
+
+@test
+fn test_a_decimal_column_is_written_as_big_endian_bytes_and_read_back_little_endian() [io]
+    // Decimal128(9, 2) is four bytes wide; the values 258 (0x102) and -2.
+    let body = hex("02010000000000000000000000000000" + "feffffffffffffffffffffffffffffff")
+    let t = ArrowDecimal128(9, 2)
+    let a = arrowcol.array(t, 2, 0, [arrowbuf.no_buffer(), arrowbuf.buffer(0, 32)])
+    let col = leaf_column("v", PqFixedLenByteArray, 4, PqLogDecimal(9, 2), 0)
+
+    match round_trip(body, a, col)
+        Err(_) => test.assert(false)
+        Ok(p)  =>
+            match arrowcol.decimal_bytes_at(p.1, p.0, 0)
+                Ok(s)  => test.assert_eq(bytes.to_hex(bytes.slice(p.1, s.start, s.start + s.len)),
+                                         "02010000000000000000000000000000")
+                Err(_) => test.assert(false)
+            match arrowcol.decimal_bytes_at(p.1, p.0, 1)
+                Ok(s)  => test.assert_eq(bytes.to_hex(bytes.slice(p.1, s.start, s.start + s.len)),
+                                         "feffffffffffffffffffffffffffffff")
+                Err(_) => test.assert(false)
+
+@test
+fn test_an_int96_column_is_refused_by_the_writer() [io]
+    let body = hex("00000000")
+    let a = arrowcol.array(ArrowInt32, 1, 0, [arrowbuf.no_buffer(), arrowbuf.buffer(0, 4)])
+    let col = leaf_column("v", PqInt96, 0, PqLogNone, 0)
+
+    match round_trip(body, a, col)
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(pqfault.is_unavailable(f))
+
+// ── Fixtures for the refusals ───────────────────────────────────────
+
+// A required INT32 column.
+fn int32_column() -> PqColumn
+    leaf_column("v", PqInt32, 0, PqLogNone, 0)
+
+// A v1 data page: its header, then the payload.
+fn data_page_of(num_values: Int, enc: PqEncoding, payload: Bytes) -> Bytes
+    var h = room(64)
+    let d = PqDataPage { num_values: num_values, num_non_null: 0 - 1, num_rows: 0 - 1, encoding: enc,
+                         definition_encoding: PqRle, repetition_encoding: PqRle, definition_len: 0,
+                         repetition_len: 0, is_compressed: true, stats: nothing_claimed(),
+                         has_stats: false }
+    match pqpage.write_data_page_v1_header(d, bytes.len(payload), bytes.len(payload), var h)
+        Err(_) => bytes.zeros(0)
+        Ok(n)  =>
+            h.seek(0)
+            bytes.concat([h.bytes(n), payload])
+
+// A dictionary page: its header, then the payload.
+fn dictionary_page_of(num_values: Int, enc: PqEncoding, payload: Bytes) -> Bytes
+    var h = room(64)
+    let d = PqDictionaryHeader { num_values: num_values, encoding: enc, is_sorted: false }
+    match pqpage.write_dictionary_header(d, bytes.len(payload), bytes.len(payload), var h)
+        Err(_) => bytes.zeros(0)
+        Ok(n)  =>
+            h.seek(0)
+            bytes.concat([h.bytes(n), payload])
+
+// The body the chunk tests decode: the file's four magic bytes, then the
+// pages, because a page offset of zero means "no such page" to a reader.
+fn with_magic(pages: Bytes) -> Bytes
+    bytes.concat([hex("50415231"), pages])
+
+// A chunk record over `pages` placed by `with_magic`; the data pages start
+// `data_at` bytes into `pages`, and a dictionary page at its start when
+// `has_dictionary`.
+fn chunk_over(pages: Bytes, col: PqColumn, num_values: Int, has_dictionary: Bool,
+              data_at: Int) -> PqColumnChunk
+    PqColumnChunk { path: col.path, physical: col.physical, codec: PqUncompressed,
+                    num_values: num_values, total_uncompressed_size: bytes.len(pages),
+                    total_compressed_size: bytes.len(pages), data_page_offset: 4 + data_at,
+                    dictionary_page_offset: (if has_dictionary then 4 else 0 - 1),
+                    offset_index_offset: 0 - 1, offset_index_length: 0, column_index_offset: 0 - 1,
+                    column_index_length: 0, encodings: [PqPlain], stats: nothing_claimed(),
+                    has_stats: false }
+
+// The fault decoding `pages` as the chunk of `col` answers, or none.
+fn decode_fault(pages: Bytes, chunk: PqColumnChunk, col: PqColumn) -> ?PqFault
+    var out = room(1024)
+    match pqarrow.chunk_to_array(with_magic(pages), 0, chunk, col, [], a_config(), var out)
+        Ok(_)  => None
+        Err(f) => Some(f)
+
+// ── Chunks the reader refuses ───────────────────────────────────────
+
+@test
+fn test_a_dictionary_index_page_without_a_dictionary_page_is_refused() [io]
+    // bit width 1, then one RLE run of one value
+    let page = data_page_of(1, PqRleDictionary, hex("01" + "02" + "00"))
+    match decode_fault(page, chunk_over(page, int32_column(), 1, false, 0), int32_column())
+        None    => test.assert(false)
+        Some(f) =>
+            match f
+                PqDictionaryMissing(_) => test.assert(true)
+                _                      => test.assert(false)
+
+@test
+fn test_a_dictionary_index_past_the_dictionary_is_refused_by_value() [io]
+    // A two-entry INT32 dictionary, then a page whose one index is 5
+    // (bit width 3, one RLE run of one value).
+    let dict = dictionary_page_of(2, PqPlain, hex("01000000" + "02000000"))
+    let data = data_page_of(1, PqRleDictionary, hex("03" + "02" + "05"))
+    let pages = bytes.concat([dict, data])
+    match decode_fault(pages, chunk_over(pages, int32_column(), 1, true, bytes.len(dict)), int32_column())
+        None    => test.assert(false)
+        Some(f) =>
+            match f
+                PqDictionaryIndexOutOfRange(i, size, _) =>
+                    test.assert_eq(i, 5)
+                    test.assert_eq(size, 2)
+                _                                       => test.assert(false)
+
+@test
+fn test_a_dictionary_page_in_an_encoding_other_than_plain_is_refused() [io]
+    let dict = dictionary_page_of(1, PqRle, hex("01000000"))
+    let data = data_page_of(1, PqRleDictionary, hex("01" + "02" + "00"))
+    let pages = bytes.concat([dict, data])
+    match decode_fault(pages, chunk_over(pages, int32_column(), 1, true, bytes.len(dict)), int32_column())
+        None    => test.assert(false)
+        Some(f) =>
+            test.assert(pqfault.is_unavailable(f))
+            match f
+                PqEncodingUnsupported(_, _) => test.assert(true)
+                _                           => test.assert(false)
+
+@test
+fn test_an_index_page_is_stepped_over_and_the_data_page_after_it_decodes() [io]
+    // Page type 1 (the index page) with both sizes zero, then one PLAIN INT32 page holding 42.
+    let skipped = hex("1502" + "1500" + "1500" + "00")
+    let data = data_page_of(1, PqPlain, hex("2a000000"))
+    let pages = bytes.concat([skipped, data])
+    var out = room(1024)
+    match pqarrow.chunk_to_array(with_magic(pages), 0, chunk_over(pages, int32_column(), 1, false, 0),
+                                 int32_column(), [], a_config(), var out)
+        Err(f) =>
+            test.assert(false)
+        Ok(p)  =>
+            out.seek(0)
+            let body = out.bytes(p.1)
+            test.assert_eq(p.0.length, 1)
+            test.assert_eq(int_of(body, p.0, 0), 42)
+
+@test
+fn test_a_data_page_in_an_unreadable_encoding_is_refused_by_name() [io]
+    let page = data_page_of(1, PqBitPacked, hex("00000000"))
+    match decode_fault(page, chunk_over(page, int32_column(), 1, false, 0), int32_column())
+        None    => test.assert(false)
+        Some(f) =>
+            test.assert(pqfault.is_unavailable(f))
+
+@test
+fn test_a_chunk_of_a_column_that_repeats_twice_is_refused() [io]
+    // A list column whose schema says it repeats at no level at all.
+    let l = PqColumn { path: "l.list.element", segments: ["l", "list", "element"], physical: PqInt64,
+                       type_length: 0, logical: PqLogNone, max_definition_level: 3,
+                       max_repetition_level: 1, repeated_at: [2] }
+    let child = arrowcol.array(ArrowInt64, 3, 0, [arrowbuf.no_buffer(), arrowbuf.buffer(16, 24)])
+    let a = arrowcol.nested_array(ArrowList, 2, 0, [arrowbuf.no_buffer(), arrowbuf.buffer(0, 12)],
+                                  [child])
+    // offsets 0, 2, 3 then the values 1, 2, 3
+    let body = hex("00000000" + "02000000" + "03000000" + "00000000" + "0100000000000000"
+                   + "0200000000000000" + "0300000000000000")
+    var s = room(8192)
+    var d = room(8192)
+    match pqarrow.array_to_chunk(qty_writer(), body, a, l, 0, pqwrite.page_buf(), var s, var d)
+        Err(_)      => test.assert(false)
+        Ok(written) =>
+            d.seek(0)
+            let pages = d.bytes(written.1)
+            let flat = PqColumn { path: l.path, segments: l.segments, physical: PqInt64, type_length: 0,
+                                  logical: PqLogNone, max_definition_level: 3,
+                                  max_repetition_level: 1, repeated_at: [] }
+            test.case("the chunk reads while its column says where it repeats")
+            var ok = room(8192)
+            match pqarrow.chunk_to_array(pages, 4, written.0.open_chunks[0], l, [], a_config(), var ok)
+                Err(_) => test.assert(false)
+                Ok(p)  =>
+                    test.assert_eq(p.0.length, 2)
+                    test.assert_eq(list.len(p.0.children), 1)
+
+            test.case("and is refused when the column does not")
+            var bad = room(8192)
+            match pqarrow.chunk_to_array(pages, 4, written.0.open_chunks[0], flat, [], a_config(), var bad)
+                Ok(_)  => test.assert(false)
+                Err(f) =>
+                    test.assert(pqfault.is_unavailable(f))
+                    match f
+                        PqEncodingUnsupported(_, _) => test.assert(true)
+                        _                           => test.assert(false)
+
+@test
+fn test_a_decoded_array_that_does_not_fit_the_callers_body_is_refused() [io]
+    let body = hex("01000000" + "02000000")
+    let a = arrowcol.array(ArrowInt32, 2, 0, [arrowbuf.no_buffer(), arrowbuf.buffer(0, 8)])
+    var s = room(8192)
+    var d = room(8192)
+    match pqarrow.array_to_chunk(qty_writer(), body, a, int32_column(), 0, pqwrite.page_buf(), var s,
+                                 var d)
+        Err(_)      => test.assert(false)
+        Ok(written) =>
+            d.seek(0)
+            let pages = d.bytes(written.1)
+            var tiny = room(4)
+            match pqarrow.chunk_to_array(pages, 4, written.0.open_chunks[0], int32_column(), [], a_config(),
+                                         var tiny)
+                Ok(_)  => test.assert(false)
+                Err(f) =>
+                    match f
+                        PqWriteBufferTooSmall(want, have, _) =>
+                            test.assert_eq(want, 8)
+                            test.assert_eq(have, 4)
+                        _                                    => test.assert(false)
+
+// ── Decimal and null columns stored as integers ─────────────────────
+
+// Pages written with `write_int_page` and closed, so a column the Arrow
+// writer never produces (an INT32 or INT64 decimal, an all-null
+// `UNKNOWN`) can be read.
+fn int_pages_of(col: PqColumn, values: [Int],
+                defs: [Int]) -> Result<(Bytes, PqColumnChunk), PqFault>
+    var s = room(8192)
+    var d = room(8192)
+    let (w, n) = pqwrite.write_int_page(qty_writer(), col, values, defs, [], pqwrite.page_buf(), var s,
+                                        var d)!
+    let closed = pqwrite.close_chunk(w, col, pqwrite.int_stats(values, list.len(defs) - list.len(values)),
+                                     true)!
+    d.seek(0)
+    Ok((d.bytes(n), closed.open_chunks[0]))
+
+@test
+fn test_an_int32_decimal_widens_to_sixteen_bytes_with_its_sign() [io]
+    let col = leaf_column("v", PqInt32, 0, PqLogDecimal(9, 2), 0)
+    match int_pages_of(col, [258, 0 - 2], [0, 0])
+        Err(_) => test.assert(false)
+        Ok(pc) =>
+            var out = room(1024)
+            match pqarrow.chunk_to_array(pc.0, 4, pc.1, col, [], a_config(), var out)
+                Err(_) => test.assert(false)
+                Ok(p)  =>
+                    out.seek(0)
+                    let body = out.bytes(p.1)
+                    match arrowcol.decimal_bytes_at(body, p.0, 0)
+                        Ok(s)  => test.assert_eq(bytes.to_hex(bytes.slice(body, s.start, s.start + s.len)),
+                                                 "02010000000000000000000000000000")
+                        Err(_) => test.assert(false)
+                    match arrowcol.decimal_bytes_at(body, p.0, 1)
+                        Ok(s)  => test.assert_eq(bytes.to_hex(bytes.slice(body, s.start, s.start + s.len)),
+                                                 "feffffffffffffffffffffffffffffff")
+                        Err(_) => test.assert(false)
+
+@test
+fn test_a_column_annotated_unknown_decodes_to_a_null_array() [io]
+    let col = leaf_column("v", PqInt32, 0, PqLogUnknown("UNKNOWN"), 1)
+    match int_pages_of(col, [], [0, 0, 0])
+        Err(_) => test.assert(false)
+        Ok(pc) =>
+            var out = room(1024)
+            match pqarrow.chunk_to_array(pc.0, 4, pc.1, col, [], a_config(), var out)
+                Err(_) => test.assert(false)
+                Ok(p)  =>
+                    test.assert_eq(p.0.length, 3)
+                    test.assert_eq(p.0.null_count, 3)
+                    match p.0.data_type
+                        ArrowNull => test.assert(true)
+                        _         => test.assert(false)
+
+// ── Schema shapes ───────────────────────────────────────────────────
+
+@test
+fn test_a_repeated_leaf_becomes_a_list_of_its_type() [io]
+    let e = element("tags", PqRepeated, PqInt32, PqLogNone, [])
+    match pqarrow.arrow_field_of(e)
+        Err(_) => test.assert(false)
+        Ok(f)  =>
+            test.assert(f.nullable == false)
+            match f.data_type
+                ArrowList => test.assert(true)
+                _         => test.assert(false)
+            test.assert_eq(f.children[0].name, "element")
+            match f.children[0].data_type
+                ArrowInt32 => test.assert(true)
+                _          => test.assert(false)
+
+@test
+fn test_a_repeated_group_becomes_a_list_of_structs() [io]
+    let kids = [element("a", PqRequired, PqInt32, PqLogNone, []),
+                element("b", PqOptional, PqDouble, PqLogNone, [])]
+    match pqarrow.arrow_field_of(element("pts", PqRepeated, PqInt64, PqLogNone, kids))
+        Err(_) => test.assert(false)
+        Ok(f)  =>
+            match f.data_type
+                ArrowList => test.assert(true)
+                _         => test.assert(false)
+            test.assert_eq(list.len(f.children), 1)
+            match f.children[0].data_type
+                ArrowStruct => test.assert(true)
+                _           => test.assert(false)
+            test.assert_eq(list.len(f.children[0].children), 2)
+
+@test
+fn test_arrow_lists_structs_and_maps_become_their_parquet_shapes() [io]
+    test.case("a large list and a fixed-size list are written as the same three-level list")
+    let item = arrowtype.field("item", ArrowInt32, true)
+    match pqarrow.parquet_element_of(arrowtype.nested_field("big", ArrowLargeList, true, [item]))
+        Err(_) => test.assert(false)
+        Ok(e)  => test.assert_eq(e.children[0].name, "list")
+    match pqarrow.parquet_element_of(arrowtype.nested_field("fix", ArrowFixedSizeList(2), false, [item]))
+        Err(_) => test.assert(false)
+        Ok(e)  => test.assert(e.repetition == PqRequired)
+
+    test.case("a struct is a group of its fields")
+    let st = arrowtype.nested_field("pt", ArrowStruct, true,
+                                    [arrowtype.field("x", ArrowInt32, false),
+                                     arrowtype.field("y", ArrowDouble_or_float(), true)])
+    match pqarrow.parquet_element_of(st)
+        Err(_) => test.assert(false)
+        Ok(e)  =>
+            test.assert_eq(list.len(e.children), 2)
+            test.assert_eq(e.children[1].name, "y")
+
+    test.case("a map is a group of its key and its value")
+    let entries = arrowtype.map_entries(ArrowUtf8, ArrowInt64, true)
+    match pqarrow.parquet_element_of(arrowtype.nested_field("m", ArrowMap(false), true, [entries]))
+        Err(_) => test.assert(false)
+        Ok(e)  => test.assert(pqtype.logical_of(e) == PqLogMap)
+
+// A DOUBLE's Arrow type, named once so the struct case reads plainly.
+fn ArrowDouble_or_float() -> arrowtype.ArrowType
+    ArrowFloat64
+
+@test
+fn test_an_arrow_list_or_map_with_the_wrong_children_is_refused() [io]
+    test.case("a list with no element field")
+    match pqarrow.parquet_element_of(arrowtype.nested_field("l", ArrowList, true, []))
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            match f
+                PqUnknownLogicalType(_, _) => test.assert(true)
+                _                          => test.assert(false)
+
+    test.case("a map whose entries are not a key and a value")
+    let lone = arrowtype.nested_field("entries", ArrowStruct, false,
+                                      [arrowtype.field("key", ArrowUtf8, false)])
+    match pqarrow.parquet_element_of(arrowtype.nested_field("m", ArrowMap(false), true, [lone]))
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            match f
+                PqUnknownLogicalType(_, _) => test.assert(true)
+                _                          => test.assert(false)
+
+    test.case("a map with no entries field at all")
+    match pqarrow.parquet_element_of(arrowtype.nested_field("m", ArrowMap(false), true, []))
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+@test
+fn test_a_column_with_no_arrow_type_is_named_before_any_data_is_read() [io]
+    // A FIXED_LEN_BYTE_ARRAY of length zero has no Arrow spelling.
+    let bad = PqColumn { path: "id", segments: ["id"], physical: PqFixedLenByteArray, type_length: 0,
+                         logical: PqLogNone, max_definition_level: 0, max_repetition_level: 0,
+                         repeated_at: [] }
+    let s = PqSchema { root: qty_schema().root, columns: [qty(), bad] }
+    let names = pqarrow.unmappable_columns(s)
+    test.assert_eq(list.len(names), 1)
+    test.assert_eq(names[0], "id")
+
+@test
+fn test_an_int96_span_that_leaves_the_page_is_refused() [io]
+    let page = hex("e803000000000000" + "8c3d2500")
+
+    test.case("a span shorter than twelve bytes")
+    match pqarrow.int96_to_nanos(page, arrowbuf.buffer(0, 8))
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(pqfault.is_incomplete(f))
+
+    test.case("and one that starts too late for twelve bytes to fit")
+    match pqarrow.int96_to_nanos(page, arrowbuf.buffer(4, 12))
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(pqfault.is_incomplete(f))
+
+// ── Levels and offsets refused ──────────────────────────────────────
+
+// The column and levels of the offsets test, with repetition levels the
+// caller picks: `rep_byte` is the bit-packed byte for slots 0 to 7.
+fn list_levels() -> PqLevels
+    PqLevels { definition: arrowbuf.buffer(2, 3), repetition: arrowbuf.buffer(0, 2),
+               has_definition: true, has_repetition: true, max_definition: 3,
+               max_repetition: 1, count: 5 }
+
+fn list_column(max_repetition: Int) -> PqColumn
+    PqColumn { path: "a.b.c", segments: ["a", "b", "c"], physical: PqInt32, type_length: 0,
+               logical: PqLogNone, max_definition_level: 3, max_repetition_level: max_repetition,
+               repeated_at: [2] }
+
+@test
+fn test_offsets_are_refused_for_a_column_that_does_not_repeat_exactly_once() [io]
+    var dst = room(256)
+    match pqarrow.levels_to_offsets(hex("0302" + "034b03"), list_levels(), list_column(2), var dst)
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            test.assert(pqfault.is_unavailable(f))
+            match f
+                PqEncodingUnsupported(_, _) => test.assert(true)
+                _                           => test.assert(false)
+
+@test
+fn test_a_page_whose_first_repetition_level_is_not_zero_has_no_offsets() [io]
+    // repetition 1 1 0 0 0 (bits 0 and 1 set), then the definition run as before
+    var dst = room(256)
+    match pqarrow.levels_to_offsets(hex("0303" + "034b03"), list_levels(), list_column(1), var dst)
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            test.assert(pqfault.is_corrupt(f))
+            match f
+                PqFirstRepetitionNotZero(saw, _) => test.assert_eq(saw, 1)
+                _                                => test.assert(false)
+
+@test
+fn test_offsets_that_do_not_fit_the_callers_cursor_are_refused() [io]
+    // Five offsets of four bytes each into a cursor of eight.
+    var dst = room(8)
+    match pqarrow.levels_to_offsets(hex("0302" + "034b03"), list_levels(), list_column(1), var dst)
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            match f
+                PqWriteBufferTooSmall(want, have, _) =>
+                    test.assert_eq(want, 20)
+                    test.assert_eq(have, 8)
+                _                                    => test.assert(false)
+
+@test
+fn test_levels_are_refused_for_an_array_that_is_not_a_one_level_list() [io]
+    test.case("a column that repeats twice")
+    match pqarrow.offsets_to_levels(bytes.zeros(24), three_ints(), list_column(2))
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(pqfault.is_unavailable(f))
+
+    test.case("and a repeating column given an array with no child")
+    match pqarrow.offsets_to_levels(bytes.zeros(24), three_ints(), list_column(1))
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(pqfault.is_unavailable(f))
+
+@test
+fn test_an_array_whose_values_lie_outside_the_body_is_refused_as_arrow() [io]
+    // Three INT64 values declared over a body of eight bytes.
+    let a = arrowcol.array(ArrowInt64, 3, 0, [arrowbuf.no_buffer(), arrowbuf.buffer(0, 24)])
+    var s = room(4096)
+    var d = room(4096)
+    match pqarrow.array_to_chunk(qty_writer(), bytes.zeros(8), a, qty(), 0, pqwrite.page_buf(), var s,
+                                 var d)
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            match f
+                PqArrowRefused(_, _) => test.assert(true)
+                _                    => test.assert(false)
+
+// ── Batches refused ─────────────────────────────────────────────────
+
+@test
+fn test_a_batch_with_a_different_column_count_than_the_schema_is_refused() [io]
+    var s = room(4096)
+    var d = room(4096)
+    let schema = arrowtype.schema([arrowtype.field("qty", ArrowInt64, false),
+                                   arrowtype.field("qty2", ArrowInt64, false)])
+    let b = arrowcol.batch(schema, [three_ints(), three_ints()], 3)
+    match pqarrow.batch_to_row_group(qty_writer(), bytes.zeros(24), b, 2, pqwrite.page_buf(), var s, var d)
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            match f
+                PqSchemaColumnMismatch(want, got, _) =>
+                    test.assert_eq(want, 1)
+                    test.assert_eq(got, 2)
+                _                                    => test.assert(false)
+
+@test
+fn test_a_row_group_with_a_column_nested_in_a_struct_is_refused_by_name() [io]
+    // schema { s { a int32 } }: one leaf, path s.a, no repetition but two segments
+    let inner = element("a", PqRequired, PqInt32, PqLogNone, [])
+    let grp = element("s", PqRequired, PqInt64, PqLogNone, [inner])
+    let root = element("schema", PqRequired, PqInt64, PqLogNone, [grp])
+    let col = PqColumn { path: "s.a", segments: ["s", "a"], physical: PqInt32, type_length: 0,
+                         logical: PqLogNone, max_definition_level: 0, max_repetition_level: 0,
+                         repeated_at: [] }
+    let g = PqRowGroup { columns: [], num_rows: 1, total_byte_size: 0, file_offset: 0 - 1, ordinal: 0 }
+    let m = PqFileMeta { version: 1, schema: PqSchema { root: root, columns: [col] }, num_rows: 1,
+                         row_groups: [g], key_value_metadata: [], created_by: "" }
+    var dst = room(64)
+    match pqarrow.row_group_to_batch(bytes.zeros(0), 0, m, 0, [], [], a_config(), var dst)
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            test.assert(pqfault.is_unavailable(f))
+            match f
+                PqEncodingUnsupported(_, _) => test.assert(true)
+                _                           => test.assert(false)
+
+@test
+fn test_a_page_whose_stream_holds_more_values_than_its_levels_name_is_refused() [io]
+    // DELTA_BINARY_PACKED: block of 128, four miniblocks, THREE values,
+    // first value 0, minimum delta 0 and four zero bit widths; the page
+    // declares one value.
+    let page = data_page_of(1, PqDeltaBinaryPacked, hex("8001" + "04" + "03" + "00" + "00" + "00000000"))
+    match decode_fault(page, chunk_over(page, int32_column(), 1, false, 0), int32_column())
+        None    => test.assert(false)
+        Some(f) =>
+            match f
+                PqValueCountWrong(_, _, _) => test.assert(true)
+                _                          => test.assert(false)

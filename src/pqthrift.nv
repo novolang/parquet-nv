@@ -463,6 +463,7 @@ fn skip_value(src: Bytes, c: PqThriftCursor, kind: PqThriftType,
     match kind
         PqThriftBoolTrue  => Ok(c)
         PqThriftBoolFalse => Ok(c)
+        // cov: skip — a Stop type is never a value: skip_struct stops on it before asking, and a list's element type is never 0 when its count is above zero
         PqThriftStop      => Ok(c)
         PqThriftI8        => skip_bytes(src, c, 1)
         PqThriftDouble    => skip_bytes(src, c, 8)

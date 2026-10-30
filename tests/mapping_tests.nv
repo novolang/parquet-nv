@@ -1,7 +1,6 @@
 // mapping_tests.nv — every row of the two type tables and every name.
 
 use std.test
-use std.list
 use std.str
 use pqarrow
 use pqtype

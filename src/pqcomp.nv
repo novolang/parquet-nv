@@ -329,12 +329,15 @@ fn zstd_block(input: Bytes, cfg: PqCodecConfig) -> Result<Bytes, PqFault>
         Ok(level) =>
             match zstdenc.compress(input, level)
                 Ok(b)  => Ok(bytes.clone(b))
+                // cov: skip — zstdenc.compress fails only when the declared and taken sizes differ, and it declares the size it takes
                 Err(f) => Err(PqCodecFailed("ZSTD", f.message(), pqfault.no_where()))
 
 fn lz4_block(input: Bytes) -> Result<Bytes, PqFault>
     match lz4block.table(14)
+        // cov: skip — 14 is a valid table size, so table() never refuses it
         Err(f)    => Err(PqCodecFailed("LZ4_RAW", f.message(), pqfault.no_where()))
         Ok(table) =>
             match lz4block.compress(input, table)
                 Ok(r)  => Ok(bytes.clone(r.data))
+                // cov: skip — lz4block.compress refuses only an input past 2 GiB, which no page reaches
                 Err(f) => Err(PqCodecFailed("LZ4_RAW", f.message(), pqfault.no_where()))

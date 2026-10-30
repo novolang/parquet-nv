@@ -297,3 +297,160 @@ fn test_a_writer_emits_the_converted_type_an_annotation_promotes_from() [io]
     match pqtype.converted_of(PqLogTimestamp(false, PqMicros))
         PqConvNone => test.assert(true)
         _          => test.assert(false)
+
+// ── Refusals ────────────────────────────────────────────────────────
+
+// A message with one leaf under it.
+fn tiny_root(repetition: PqRepetition) -> PqSchemaElement
+    pqtype.group("schema", repetition, [bare_leaf("x", PqRequired, PqInt32)])
+
+@test
+fn test_a_flat_schema_whose_counts_do_not_fit_is_refused() [io]
+    let leaf = bare_leaf("x", PqRequired, PqInt32)
+
+    test.case("nothing at all is not a schema")
+    match pqtype.schema_of_flat([], [])
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("a count list of another length")
+    match pqtype.schema_of_flat([leaf, leaf], [0])
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("elements left over after the root's tree")
+    match pqtype.schema_of_flat([leaf, leaf], [0, 0])
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("a root that claims a child the list does not hold")
+    match pqtype.schema_of_flat([leaf, leaf], [2, 0])
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("a chain of groups deeper than any real schema")
+    var chain: [PqSchemaElement] = []
+    var counts: [Int] = []
+    for _ in 0..70
+        list.push(chain, bare_leaf("g", PqRequired, PqInt32))
+        list.push(counts, 1)
+    match pqtype.schema_of_flat(chain, counts)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+@test
+fn test_a_repeated_root_and_a_missing_column_are_refused() [io]
+    test.case("the leaves of a repeated root")
+    match pqtype.leaves(tiny_root(PqRepeated))
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("a repeated root in a schema is reported by the check")
+    let s = PqSchema { root: tiny_root(PqRepeated), columns: [] }
+    test.assert(list.len(pqtype.check_schema(s)) > 0)
+
+    test.case("and so is an element fault anywhere under the root")
+    let broken = pqtype.group("schema", PqRequired,
+                              [pqtype.annotated_leaf("f", PqRequired, PqFixedLenByteArray, 0, PqLogNone)])
+    test.assert(list.len(pqtype.check_schema(PqSchema { root: broken, columns: [] })) > 0)
+
+    test.case("a column path that is not in the schema")
+    match pqtype.column(nested_schema(), "a.b.nope")
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+@test
+fn test_a_fault_in_a_nested_element_is_found_by_the_check_above_it() [io]
+    let bad = pqtype.annotated_leaf("f", PqRequired, PqFixedLenByteArray, 0, PqLogNone)
+    let outer = pqtype.group("outer", PqRequired, [pqtype.group("inner", PqRequired, [bad])])
+    test.case("a fixed-length column with no length")
+    test.assert_eq(list.len(pqtype.check_element(bad)), 1)
+    test.case("is still one fault two groups up")
+    test.assert_eq(list.len(pqtype.check_element(outer)), 1)
+
+@test
+fn test_a_decimal_is_checked_against_each_physical_type_it_may_ride_on() [io]
+    test.case("nine digits fit an int32 and ten do not")
+    test.assert_eq(list.len(pqtype.check_element(pqtype.annotated_leaf("d", PqRequired, PqInt32, 0, PqLogDecimal(9, 2)))),
+        0)
+    test.assert_eq(list.len(pqtype.check_element(pqtype.annotated_leaf("d", PqRequired, PqInt32, 0, PqLogDecimal(10, 2)))),
+        1)
+
+    test.case("eighteen fit an int64 and nineteen do not")
+    test.assert_eq(list.len(pqtype.check_element(pqtype.annotated_leaf("d", PqRequired, PqInt64, 0, PqLogDecimal(18, 2)))),
+        0)
+    test.assert_eq(list.len(pqtype.check_element(pqtype.annotated_leaf("d", PqRequired, PqInt64, 0, PqLogDecimal(19, 2)))),
+        1)
+
+    test.case("a byte array holds any precision")
+    test.assert_eq(list.len(pqtype.check_element(pqtype.annotated_leaf("d", PqRequired, PqByteArray, 0, PqLogDecimal(50, 2)))),
+        0)
+
+@test
+fn test_a_list_or_map_group_with_the_wrong_shape_is_reported() [io]
+    let one = bare_leaf("element", PqOptional, PqInt64)
+    let repeated = pqtype.group("list", PqRepeated, [one])
+    let optional = pqtype.group("list", PqOptional, [one])
+
+    test.case("a list with two children")
+    test.assert_eq(list.len(pqtype.check_element(pqtype.annotated_group("l", PqOptional, PqLogList, [one, one]))),
+        1)
+
+    test.case("a list whose child is not repeated")
+    test.assert_eq(list.len(pqtype.check_element(pqtype.annotated_group("l", PqOptional, PqLogList, [optional]))),
+        1)
+
+    test.case("a list of the specification's shape")
+    test.assert_eq(list.len(pqtype.check_element(pqtype.annotated_group("l", PqOptional, PqLogList, [repeated]))),
+        0)
+
+    test.case("a map with two children")
+    test.assert_eq(list.len(pqtype.check_element(pqtype.annotated_group("m", PqOptional, PqLogMap, [one, one]))),
+        1)
+
+    test.case("a map whose key_value group is not repeated")
+    let kv_optional = pqtype.group("key_value", PqOptional,
+                                   [bare_leaf("key", PqRequired, PqInt64), bare_leaf("value", PqOptional, PqInt64)])
+    test.assert_eq(list.len(pqtype.check_element(pqtype.annotated_group("m", PqOptional, PqLogMap, [kv_optional]))),
+        1)
+
+    test.case("a map whose key_value group holds one child")
+    let kv_one = pqtype.group("key_value", PqRepeated, [bare_leaf("key", PqRequired, PqInt64)])
+    test.assert_eq(list.len(pqtype.check_element(pqtype.annotated_group("m", PqOptional, PqLogMap, [kv_one]))), 1)
+
+    test.case("a map whose key is optional")
+    let kv_key = pqtype.group("key_value", PqRepeated,
+                              [bare_leaf("key", PqOptional, PqInt64), bare_leaf("value", PqOptional, PqInt64)])
+    test.assert_eq(list.len(pqtype.check_element(pqtype.annotated_group("m", PqOptional, PqLogMap, [kv_key]))), 1)
+
+@test
+fn test_an_integer_annotation_promotes_to_its_converted_type_at_every_width() [io]
+    let widths = [8, 16, 32, 64]
+    let signed = [PqConvInt8, PqConvInt16, PqConvInt32, PqConvInt64]
+    let unsigned = [PqConvUint8, PqConvUint16, PqConvUint32, PqConvUint64]
+    for i in 0..4
+        test.case("${widths[i]} bits, signed and not")
+        test.assert(pqtype.converted_of(PqLogInteger(widths[i], true)) == signed[i])
+        test.assert(pqtype.converted_of(PqLogInteger(widths[i], false)) == unsigned[i])
+    test.case("a width nobody defined has no converted spelling")
+    test.assert(pqtype.converted_of(PqLogInteger(24, true)) == PqConvNone)
+    test.assert(pqtype.converted_of(PqLogInteger(24, false)) == PqConvNone)
+
+@test
+fn test_the_level_maxima_of_a_path_count_optional_and_repeated_steps_apart() [io]
+    let req = bare_leaf("a", PqRequired, PqInt32)
+    let opt = bare_leaf("b", PqOptional, PqInt32)
+    let rep = bare_leaf("c", PqRepeated, PqInt32)
+
+    test.case("required steps add nothing")
+    test.assert_eq(pqtype.max_definition_level([req, req]), 0)
+    test.assert_eq(pqtype.max_repetition_level([req, req]), 0)
+
+    test.case("an optional step adds a definition level only")
+    test.assert_eq(pqtype.max_definition_level([req, opt]), 1)
+    test.assert_eq(pqtype.max_repetition_level([req, opt]), 0)
+
+    test.case("a repeated step adds one of each")
+    test.assert_eq(pqtype.max_definition_level([opt, rep]), 2)
+    test.assert_eq(pqtype.max_repetition_level([opt, rep]), 1)
+    test.assert_eq(pqtype.max_repetition_level([rep, rep]), 2)

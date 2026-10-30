@@ -807,6 +807,7 @@ fn decode_chunk(body: Bytes, body_at: Int, chunk: PqColumnChunk, col: PqColumn,
                 list.push(valids, false)
                 list.push(full, null_cell(atype))
         if next != list.len(cells)
+            // cov: skip — value_cells returns exactly the count asked for, so the cursor ends at the cell count
             return Err(PqValueCountWrong(list.len(cells), next, pqfault.in_chunk(0 - 1, col.path, 0 - 1)))
         let a = make_array(atype, valids, full, var dst)!
         return Ok((a, dst.pos() - start))

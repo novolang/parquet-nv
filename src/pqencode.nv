@@ -782,7 +782,7 @@ fn hybrid(values: [Int], width: Int) -> Bytes
         let r = run_at(values, i)
         if r >= 8
             put_uvarint(var c, r << 1)
-            put_le(var c, values[i], (width + 7) / 8)
+            put_le(var c, run_value(values, i), (width + 7) / 8)
             i = i + r
         else
             var groups = 0
@@ -796,6 +796,10 @@ fn hybrid(values: [Int], width: Int) -> Bytes
             pack(var c, values, start, groups * 8, width)
     let used = c.pos()
     bytes.slice(c.finish(), 0, used)
+
+// The value a run starting at `i` repeats.
+fn run_value(values: [Int], i: Int) -> Int
+    values[i]
 
 // How many equal values start at `i`.
 fn run_at(values: [Int], i: Int) -> Int
@@ -831,4 +835,5 @@ fn pack(var c: Cursor, values: [Int], start: Int, slots: Int, width: Int)
                 acc = 0
                 have = 0
     if have > 0
+        // cov: skip — hybrid always packs a multiple of 8 slots, so the bit count ends byte-aligned
         c.put_u8(acc)

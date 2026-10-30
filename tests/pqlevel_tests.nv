@@ -23,6 +23,7 @@
 use std.test
 use std.list
 use pqlevel
+use pqfault
 use arrowbuf
 use pqtype
 
@@ -253,3 +254,125 @@ fn test_a_level_bound_covers_one_bit_per_slot_at_least() [io]
 
     test.case("and two bits per slot need at least twice that")
     test.assert(pqlevel.level_bound(1000, 3) >= 250)
+
+// ── Refusals ────────────────────────────────────────────────────────
+
+// The levels of `v2_page` as a column of the given maxima, with the
+// definition stream and the repetition stream both at the same width.
+fn narrow(max_definition: Int, max_repetition: Int) -> PqLevels
+    PqLevels { definition: arrowbuf.buffer(2, 3), repetition: arrowbuf.buffer(2, 3),
+               has_definition: true, has_repetition: true, max_definition: max_definition,
+               max_repetition: max_repetition, count: 5 }
+
+fn narrow_column(max_definition: Int, max_repetition: Int) -> PqColumn
+    PqColumn { path: "a.b.c", segments: ["a", "b", "c"], physical: PqInt32, type_length: 0,
+               logical: PqLogNone, max_definition_level: max_definition,
+               max_repetition_level: max_repetition, repeated_at: [] }
+
+@test
+fn test_a_v2_span_past_the_page_is_refused() [io]
+    match pqlevel.levels_of_v2(v2_page(), 0, 99, 2, abc(), 5)
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(pqfault.is_incomplete(f))
+
+@test
+fn test_a_slot_outside_the_page_has_no_level() [io]
+    test.case("a negative or too-large slot has no definition level")
+    match pqlevel.definition_at(v2_page(), located(), 99)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+    match pqlevel.definition_at(v2_page(), located(), 0 - 1)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("nor a repetition level")
+    match pqlevel.repetition_at(v2_page(), located(), 99)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+    match pqlevel.repetition_at(v2_page(), located(), 1)
+        Ok(r)  => test.assert_eq(r, 1)
+        Err(_) => test.assert(false)
+
+@test
+fn test_record_starts_refuses_a_page_that_opens_mid_record() [io]
+    let bad = hex("0303" + "034b03")
+    match pqlevel.record_starts(bad, located())
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(pqfault.is_corrupt(f))
+
+@test
+fn test_the_schema_path_decides_between_a_null_and_an_empty_list_for_required_steps() [io]
+    let x = element("x", PqRequired, [])
+    let y = element("y", PqRepeated, [])
+    let z = element("z", PqOptional, [])
+
+    test.case("a required step adds no definition level, so level 0 stops at the repeated one")
+    test.assert(pqlevel.is_empty_list_level(abc(), [x, y, z], 0))
+
+    test.case("a level below zero is nothing")
+    test.assert(pqlevel.is_empty_list_level(abc(), abc_path(), 0 - 1) == false)
+
+    test.case("a path shorter than the level never reaches it")
+    test.assert(pqlevel.is_empty_list_level(abc(), [x], 2) == false)
+
+@test
+fn test_check_levels_names_each_way_a_stream_contradicts_its_column() [io]
+    test.case("a column whose maxima differ from the levels' is one fault")
+    test.assert_eq(list.len(pqlevel.check_levels(v2_page(), located(), flat())), 1)
+
+    test.case("a definition level past the column's maximum is a fault")
+    test.assert(list.len(pqlevel.check_levels(v2_page(), narrow(2, 0), narrow_column(2, 0))) > 0)
+
+    test.case("so is a repetition level past it, and a first one that is not zero")
+    test.assert(list.len(pqlevel.check_levels(v2_page(), narrow(0, 2), narrow_column(0, 2))) > 1)
+
+    test.case("a stream that runs past the page is reported rather than decoded")
+    let past = PqLevels { definition: arrowbuf.buffer(40, 3), repetition: arrowbuf.buffer(40, 3),
+                          has_definition: true, has_repetition: true, max_definition: 3, max_repetition: 1,
+                          count: 5 }
+    test.assert_eq(list.len(pqlevel.check_levels(v2_page(), past, abc())), 2)
+
+@test
+fn test_a_v1_page_too_short_for_its_length_prefix_is_refused() [io]
+    test.case("no room for the four-byte length")
+    match pqlevel.levels_of_v1(hex("0200"), 0, abc(), 5)
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(pqfault.is_incomplete(f))
+
+    test.case("a length that runs past the page")
+    match pqlevel.levels_of_v1(hex("ff000000" + "03"), 0, abc(), 5)
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(pqfault.is_incomplete(f))
+
+// ── Widths ──────────────────────────────────────────────────────────
+
+@test
+fn test_a_level_width_is_the_fewest_bits_that_hold_the_maximum() [io]
+    for max in 0..40
+        test.case("maximum ${max}")
+        let w = pqlevel.bit_width(max)
+        test.assert((1 << w) > max)
+        test.assert(w == 0 or (1 << (w - 1)) <= max)
+
+@test
+fn test_the_bound_of_a_level_stream_grows_with_the_count_and_is_zero_without_a_stream() [io]
+    test.assert_eq(pqlevel.level_bound(100, 0), 0)
+    test.assert_eq(pqlevel.level_bound(100, 0 - 1), 0)
+    var last = 0
+    for count in [1, 10, 100, 1000, 10000]
+        let b = pqlevel.level_bound(count, 3)
+        test.assert(b >= last)
+        last = b
+
+@test
+fn test_a_stream_is_present_exactly_when_the_maximum_is_above_zero() [io]
+    test.assert(pqlevel.stream_is_present(0) == false)
+    test.assert(pqlevel.stream_is_present(1))
+    test.assert(pqlevel.stream_is_present(7))
+
+@test
+fn test_levels_end_is_after_the_last_stream_that_is_present() [io]
+    test.case("a flat column has no streams, so the values begin where the caller said")
+    test.assert_eq(pqlevel.levels_end(pqlevel.flat_levels(5), 9), 9)
+    test.case("a nested column ends after its definition stream")
+    test.assert_eq(pqlevel.levels_end(located(), 0), 5)

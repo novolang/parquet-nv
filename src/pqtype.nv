@@ -280,8 +280,7 @@ pub fn max_definition_level(path: [PqSchemaElement]) -> Int
     var n = 0
     for e in path
         match e.repetition
-            PqRequired =>
-                n = n
+            PqRequired => 0
             _          =>
                 n = n + 1
     n
@@ -297,8 +296,7 @@ pub fn max_repetition_level(path: [PqSchemaElement]) -> Int
         match e.repetition
             PqRepeated =>
                 n = n + 1
-            _          =>
-                n = n
+            _          => 0
     n
 
 // The column with this dotted path, or a fault naming it.
@@ -665,8 +663,7 @@ fn repeated_levels(path: [PqSchemaElement]) -> [Int]
     var depth = 0
     for e in path
         match e.repetition
-            PqRequired =>
-                depth = depth
+            PqRequired => 0
             PqOptional =>
                 depth = depth + 1
             PqRepeated =>

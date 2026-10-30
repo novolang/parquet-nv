@@ -337,3 +337,273 @@ fn test_a_reset_scratch_buffer_has_built_nothing() [io]
     test.assert_eq(b.raw_len, 0)
     test.assert_eq(b.packed_len, 0)
     test.assert_eq(pqwrite.built_span(no_pages()).len, 0)
+
+// ── Refusals ────────────────────────────────────────────────────────
+
+// An optional INT64 inside a repeated group: one level of each.
+fn nested_int() -> PqColumn
+    PqColumn { path: "r", segments: ["r"], physical: PqInt64, type_length: 0, logical: PqLogNone,
+               max_definition_level: 1, max_repetition_level: 1, repeated_at: [1] }
+
+// A FIXED_LEN_BYTE_ARRAY(4) leaf.
+fn four_wide() -> PqColumn
+    PqColumn { path: "id", segments: ["id"], physical: PqFixedLenByteArray, type_length: 4,
+               logical: PqLogNone, max_definition_level: 0, max_repetition_level: 0, repeated_at: [] }
+
+// A closed chunk of a named column holding `n` values.
+fn chunk_of(name: Str, n: Int) -> PqColumnChunk
+    PqColumnChunk { path: name, physical: PqInt64, codec: PqUncompressed, num_values: n,
+                    total_uncompressed_size: 50, total_compressed_size: 50,
+                    data_page_offset: 4, dictionary_page_offset: 0 - 1,
+                    offset_index_offset: 0 - 1, offset_index_length: 0,
+                    column_index_offset: 0 - 1, column_index_length: 0, encodings: [PqPlain],
+                    stats: nothing_claimed(), has_stats: false }
+
+fn four_chunks(second: Str, n: Int) -> [PqColumnChunk]
+    [chunk_of("qty", 3), chunk_of(second, n), chunk_of("flag", 3), chunk_of("label", 3)]
+
+@test
+fn test_a_writer_refuses_a_bad_schema_and_a_codec_it_cannot_write() [io]
+    test.case("a repeated root")
+    let bad_root = element("schema", PqRepeated, PqInt64, [element("qty", PqRequired, PqInt64, [])])
+    match pqwrite.writer(PqSchema { root: bad_root, columns: [qty()] }, PqZstd, a_config())
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("Snappy, which the writer never emits")
+    match pqwrite.writer(four_leaves(), PqSnappy, a_config())
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+@test
+fn test_the_page_scratch_bound_covers_every_physical_type() [io]
+    let kinds = [PqBoolean, PqInt32, PqInt64, PqInt96, PqFloat, PqDouble, PqByteArray]
+    for k in kinds
+        match pqwrite.page_scratch_bound(flat_column("x", k, 0), 100, PqUncompressed)
+            Ok(n)  => test.assert(n > 0)
+            Err(_) => test.assert(false)
+    match pqwrite.page_scratch_bound(four_wide(), 100, PqUncompressed)
+        Ok(n)  => test.assert(n >= 400)
+        Err(_) => test.assert(false)
+
+@test
+fn test_the_prologue_is_written_once_and_into_room() [io]
+    test.case("a second prologue")
+    var dst = room(8)
+    match pqwrite.write_prologue(writer_at(4, []), var dst)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("a cursor with no room for the magic")
+    var tiny = room(2)
+    match pqwrite.write_prologue(unstarted(), var tiny)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+@test
+fn test_an_unstarted_writer_refuses_every_call_that_needs_the_magic() [io]
+    var scratch = room(64)
+    var dst = room(64)
+    match pqwrite.open_row_group(unstarted())
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+    match pqwrite.close_row_group(unstarted(), 0)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+@test
+fn test_a_dictionary_page_is_refused_for_the_wrong_values_or_room() [io]
+    test.case("fixed-width values of the declared width are written")
+    var s1 = room(4096)
+    var d1 = room(4096)
+    match pqwrite.write_dictionary_page(writer_at(4, []), four_wide(), [bytes.from_str("abcd"), bytes.from_str("wxyz")],
+                                        no_pages(), var s1, var d1)
+        Ok(p)  => test.assert(p.1 > 0)
+        Err(_) => test.assert(false)
+
+    test.case("and one of another width is refused")
+    var s2 = room(4096)
+    var d2 = room(4096)
+    match pqwrite.write_dictionary_page(writer_at(4, []), four_wide(), [bytes.from_str("abc")],
+                                        no_pages(), var s2, var d2)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("a dictionary of integers is not written")
+    var s3 = room(4096)
+    var d3 = room(4096)
+    match pqwrite.write_dictionary_page(writer_at(4, []), qty(), [bytes.from_str("abcdefgh")],
+                                        no_pages(), var s3, var d3)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("a destination too small for the page")
+    var s4 = room(4096)
+    var d4 = room(3)
+    match pqwrite.write_dictionary_page(writer_at(4, []), label(), [bytes.from_str("north")],
+                                        no_pages(), var s4, var d4)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+@test
+fn test_a_page_writer_refuses_a_column_of_another_physical_type() [io]
+    var s = room(4096)
+    var d = room(4096)
+    test.case("an integer page of a byte-array column")
+    match pqwrite.write_int_page(writer_at(4, []), label(), [1], [1], [0], no_pages(), var s, var d)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("a float page of an integer column")
+    match pqwrite.write_float_page(writer_at(4, []), qty(), [1.5], [0], [0], no_pages(), var s, var d)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("a boolean page of an integer column")
+    match pqwrite.write_bool_page(writer_at(4, []), qty(), [true], [0], [0], no_pages(), var s, var d)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("a byte-array page of an integer column")
+    match pqwrite.write_bytes_page(writer_at(4, []), qty(), [bytes.from_str("a")], [0], [0], no_pages(), var s, var d)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+@test
+fn test_a_fixed_width_page_holds_values_of_the_declared_width_and_fits_its_scratch() [io]
+    test.case("two values of four bytes")
+    var s1 = room(4096)
+    var d1 = room(4096)
+    match pqwrite.write_bytes_page(writer_at(4, []), four_wide(), [bytes.from_str("abcd"), bytes.from_str("wxyz")],
+                                   [0, 0], [0, 0], no_pages(), var s1, var d1)
+        Ok(p)  => test.assert_eq(p.0.written, 4 + p.1)
+        Err(_) => test.assert(false)
+
+    test.case("a value of three")
+    var s2 = room(4096)
+    var d2 = room(4096)
+    match pqwrite.write_bytes_page(writer_at(4, []), four_wide(), [bytes.from_str("abc")], [0], [0],
+                                   no_pages(), var s2, var d2)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("a scratch buffer with room for one value of two")
+    var s3 = room(4)
+    var d3 = room(4096)
+    match pqwrite.write_bytes_page(writer_at(4, []), four_wide(), [bytes.from_str("abcd"), bytes.from_str("wxyz")],
+                                   [0, 0], [0, 0], no_pages(), var s3, var d3)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+@test
+fn test_a_page_of_one_dictionary_entry_still_has_a_bit_width_of_one() [io]
+    var s = room(4096)
+    var d = room(4096)
+    match pqwrite.write_index_page(writer_at(4, []), label(), [0, 0, 0], 1, [1, 1, 1], [0, 0, 0],
+                                   no_pages(), var s, var d)
+        Ok(p)  => test.assert_eq(p.0.written, 4 + p.1)
+        Err(_) => test.assert(false)
+
+@test
+fn test_a_page_into_a_destination_too_small_is_refused() [io]
+    var s = room(4096)
+    var d = room(2)
+    match pqwrite.write_int_page(writer_at(4, []), qty(), [1, 2, 3], [0, 0, 0], [0, 0, 0], no_pages(), var s, var d)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+@test
+fn test_the_level_lists_of_a_nested_page_are_checked_against_the_column() [io]
+    test.case("a well-formed nested page")
+    var s0 = room(4096)
+    var d0 = room(4096)
+    match pqwrite.write_int_page(writer_at(4, []), nested_int(), [1, 2], [1, 1], [0, 1], no_pages(), var s0, var d0)
+        Ok(p)  => test.assert_eq(p.0.written, 4 + p.1)
+        Err(_) => test.assert(false)
+
+    test.case("repetition levels fewer than the slots")
+    var s1 = room(4096)
+    var d1 = room(4096)
+    match pqwrite.write_int_page(writer_at(4, []), nested_int(), [1, 2], [1, 1], [0], no_pages(), var s1, var d1)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("a definition level above the maximum")
+    var s2 = room(4096)
+    var d2 = room(4096)
+    match pqwrite.write_int_page(writer_at(4, []), nested_int(), [1], [2], [0], no_pages(), var s2, var d2)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("a repetition level above the maximum")
+    var s3 = room(4096)
+    var d3 = room(4096)
+    match pqwrite.write_int_page(writer_at(4, []), nested_int(), [1, 2], [1, 1], [0, 2], no_pages(), var s3, var d3)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("a first repetition level that is not zero")
+    var s4 = room(4096)
+    var d4 = room(4096)
+    match pqwrite.write_int_page(writer_at(4, []), nested_int(), [1, 2], [1, 1], [1, 1], no_pages(), var s4, var d4)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+@test
+fn test_a_row_group_is_refused_for_a_misnamed_chunk_or_a_wrong_count() [io]
+    test.case("four chunks, the second not named for the second leaf")
+    match pqwrite.close_row_group(writer_at(54, four_chunks("cost", 3)), 3)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("four chunks in order, one holding the wrong number of values")
+    match pqwrite.close_row_group(writer_at(54, four_chunks("price", 2)), 3)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("four chunks in order and agreeing")
+    match pqwrite.close_row_group(writer_at(54, four_chunks("price", 3)), 3)
+        Ok(w)  => test.assert_eq(list.len(w.row_groups), 1)
+        Err(_) => test.assert(false)
+
+@test
+fn test_finish_refuses_a_row_group_left_open_and_a_destination_too_small() [io]
+    var dst = room(4096)
+    match pqwrite.finish(writer_at(4, [qty_chunk()]), var dst)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    var tiny = room(2)
+    match pqwrite.finish(writer_at(4, []), var tiny)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+@test
+fn test_chunk_statistics_are_cut_to_what_the_column_can_order() [io]
+    test.case("an unsigned integer annotation keeps the null count and drops the signed bounds")
+    let unsigned = PqColumn { path: "u", segments: ["u"], physical: PqInt32, type_length: 0,
+                              logical: PqLogInteger(32, false), max_definition_level: 0,
+                              max_repetition_level: 0, repeated_at: [] }
+    match pqwrite.close_chunk(writer_at(54, []), unsigned, pqwrite.int_stats([3, 1, 2], 0), true)
+        Err(_) => test.assert(false)
+        Ok(w)  =>
+            test.assert_eq(list.len(w.open_chunks), 1)
+            test.assert(w.open_chunks[0].stats.has_min_value == false)
+
+    test.case("a fixed-width column keeps its bounds")
+    match pqwrite.close_chunk(writer_at(54, []), four_wide(),
+                              pqwrite.bytes_stats([bytes.from_str("abcd"), bytes.from_str("wxyz")], 0, 16), true)
+        Err(_) => test.assert(false)
+        Ok(w)  => test.assert(w.open_chunks[0].stats.has_min_value)
+
+    test.case("a boolean column has a null count and no bounds")
+    match pqwrite.close_chunk(writer_at(54, []), flag(), pqwrite.int_stats([1, 0], 2), true)
+        Err(_) => test.assert(false)
+        Ok(w)  =>
+            test.assert(w.open_chunks[0].stats.has_null_count)
+            test.assert(w.open_chunks[0].stats.has_min_value == false)
+
+    test.case("statistics that do not say how many nulls there were are dropped whole")
+    match pqwrite.close_chunk(writer_at(54, []), qty(), nothing_claimed(), true)
+        Err(_) => test.assert(false)
+        Ok(w)  => test.assert(w.open_chunks[0].has_stats == false)

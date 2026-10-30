@@ -21,6 +21,7 @@ use std.list
 use pqencode
 use arrowbuf
 use pqtype
+use pqfault
 
 // The bytes a hex string spells.
 fn hex(text: Str) -> Bytes
@@ -327,3 +328,427 @@ fn test_the_hybrid_bound_covers_every_value_bit_packed() [io]
 
     test.case("a thousand three-bit values: at least 375 bytes of bits")
     test.assert(pqencode.rle_bound(1000, 3) >= 375)
+
+// ── Coverage of the refusals and the remaining layouts ──────────────
+
+// What fault class a result carries: "ok", or the class the fault is in.
+fn class_of<T>(r: Result<T, PqFault>) -> Str
+    match r
+        Ok(_)  => "ok"
+        Err(f) =>
+            if pqfault.is_corrupt(f)
+                "corrupt"
+            else if pqfault.is_incomplete(f)
+                "incomplete"
+            else if pqfault.is_unavailable(f)
+                "unavailable"
+            else
+                "other"
+
+@test
+fn test_every_encoding_code_and_name_round_trips() [io]
+    test.case("each code names an encoding that gives the same code back")
+    for code in [0, 2, 3, 4, 5, 6, 7, 8, 9]
+        match pqencode.encoding_of_code(code)
+            Ok(e)  => test.assert_eq(pqencode.encoding_code(e), code)
+            Err(_) => test.assert(false)
+
+    test.case("an unassigned code is refused and an unknown encoding keeps its code")
+    test.assert_eq(class_of(pqencode.encoding_of_code(1)), "corrupt")
+    test.assert_eq(pqencode.encoding_code(PqUnknownEncodingCode(41)), 41)
+
+    test.case("the names are the format's spelling")
+    test.assert_eq(pqencode.encoding_name(PqPlainDictionary), "PLAIN_DICTIONARY")
+    test.assert_eq(pqencode.encoding_name(PqRle), "RLE")
+    test.assert_eq(pqencode.encoding_name(PqBitPacked), "BIT_PACKED")
+    test.assert_eq(pqencode.encoding_name(PqDeltaByteArray), "DELTA_BYTE_ARRAY")
+    test.assert_eq(pqencode.encoding_name(PqRleDictionary), "RLE_DICTIONARY")
+    test.assert_eq(pqencode.encoding_name(PqByteStreamSplit), "BYTE_STREAM_SPLIT")
+    test.assert_eq(pqencode.encoding_name(PqDeltaLengthByteArray), "DELTA_LENGTH_BYTE_ARRAY")
+    test.assert_eq(pqencode.encoding_name(PqUnknownEncodingCode(41)), "UNKNOWN(41)")
+
+@test
+fn test_a_dictionary_encoding_is_the_one_that_stores_indices() [io]
+    test.assert(pqencode.is_dictionary_encoding(PqRleDictionary, false))
+    test.assert(pqencode.is_dictionary_encoding(PqPlainDictionary, false))
+    test.assert(pqencode.is_dictionary_encoding(PqPlainDictionary, true) == false)
+    test.assert(pqencode.is_dictionary_encoding(PqPlain, false) == false)
+
+@test
+fn test_an_encoding_fits_only_the_physical_types_it_is_defined_for() [io]
+    test.case("the three that fit anything")
+    test.assert(pqencode.encoding_fits(PqPlain, PqByteArray))
+    test.assert(pqencode.encoding_fits(PqPlainDictionary, PqDouble))
+    test.assert(pqencode.encoding_fits(PqRleDictionary, PqFloat))
+
+    test.case("RLE is for booleans and integers")
+    test.assert(pqencode.encoding_fits(PqRle, PqBoolean))
+    test.assert(pqencode.encoding_fits(PqRle, PqInt32))
+    test.assert(pqencode.encoding_fits(PqRle, PqInt64))
+    test.assert(pqencode.encoding_fits(PqRle, PqDouble) == false)
+
+    test.case("BIT_PACKED and an unknown code fit nothing")
+    test.assert(pqencode.encoding_fits(PqBitPacked, PqInt32) == false)
+    test.assert(pqencode.encoding_fits(PqUnknownEncodingCode(41), PqInt32) == false)
+
+    test.case("DELTA_BINARY_PACKED is integers only")
+    test.assert(pqencode.encoding_fits(PqDeltaBinaryPacked, PqInt32))
+    test.assert(pqencode.encoding_fits(PqDeltaBinaryPacked, PqInt64))
+    test.assert(pqencode.encoding_fits(PqDeltaBinaryPacked, PqByteArray) == false)
+
+    test.case("DELTA_LENGTH_BYTE_ARRAY is BYTE_ARRAY only")
+    test.assert(pqencode.encoding_fits(PqDeltaLengthByteArray, PqByteArray))
+    test.assert(pqencode.encoding_fits(PqDeltaLengthByteArray, PqInt32) == false)
+
+    test.case("DELTA_BYTE_ARRAY is the two byte-array types")
+    test.assert(pqencode.encoding_fits(PqDeltaByteArray, PqByteArray))
+    test.assert(pqencode.encoding_fits(PqDeltaByteArray, PqFixedLenByteArray))
+    test.assert(pqencode.encoding_fits(PqDeltaByteArray, PqInt32) == false)
+
+    test.case("BYTE_STREAM_SPLIT is fixed-width types")
+    test.assert(pqencode.encoding_fits(PqByteStreamSplit, PqFloat))
+    test.assert(pqencode.encoding_fits(PqByteStreamSplit, PqDouble))
+    test.assert(pqencode.encoding_fits(PqByteStreamSplit, PqInt32))
+    test.assert(pqencode.encoding_fits(PqByteStreamSplit, PqInt64))
+    test.assert(pqencode.encoding_fits(PqByteStreamSplit, PqFixedLenByteArray))
+    test.assert(pqencode.encoding_fits(PqByteStreamSplit, PqByteArray) == false)
+
+@test
+fn test_plain_reads_refuse_the_wrong_type_the_wrong_size_and_the_wrong_index() [io]
+    test.case("a negative count and a BYTE_ARRAY have no PLAIN size")
+    test.assert_eq(class_of(pqencode.plain_size(PqInt32, 0, 0 - 1)), "corrupt")
+    test.assert_eq(class_of(pqencode.plain_size(PqByteArray, 0, 3)), "unavailable")
+
+    test.case("a FIXED_LEN_BYTE_ARRAY needs a positive type length")
+    test.assert_eq(class_of(pqencode.plain_size(PqFixedLenByteArray, 0, 3)), "corrupt")
+    test.assert_eq(class_of(pqencode.plain_fixed_at(arrowbuf.buffer(0, 8), 0, 0)), "corrupt")
+    test.assert_eq(class_of(pqencode.plain_fixed_at(arrowbuf.buffer(0, 8), 4, 2)), "corrupt")
+
+    test.case("a boolean index past the last bit is refused")
+    let b = hex("05")
+    test.assert_eq(class_of(pqencode.plain_int_at(b, whole(b), PqBoolean, 8)), "corrupt")
+    test.assert_eq(class_of(pqencode.plain_int_at(b, whole(b), PqBoolean, 0 - 1)), "corrupt")
+
+    test.case("a DOUBLE is not an integer and an INT32 is not a float")
+    let d = hex("000000000000f83f")
+    test.assert_eq(class_of(pqencode.plain_int_at(d, whole(d), PqDouble, 0)), "unavailable")
+    test.assert_eq(class_of(pqencode.plain_float_at(d, whole(d), PqInt32, 0)), "unavailable")
+
+    test.case("a span that leaves its page is refused before any read")
+    test.assert_eq(class_of(pqencode.plain_int_at(d, arrowbuf.buffer(4, 8), PqInt64, 0)), "incomplete")
+
+    test.case("INT96 is twelve bytes and its low eight are the value")
+    let i96 = hex("0100000000000000" + "d0070000")
+    match pqencode.plain_int_at(i96, whole(i96), PqInt96, 0)
+        Ok(v)  => test.assert_eq(v, 1)
+        Err(_) => test.assert(false)
+    test.assert_eq(class_of(pqencode.plain_int_at(i96, whole(i96), PqInt96, 1)), "corrupt")
+
+@test
+fn test_a_plain_byte_array_that_stops_short_is_incomplete() [io]
+    // one value, "hi" behind length 2
+    let page = hex("020000006869")
+
+    test.case("asking for element 1 of a one-value page runs out in the length")
+    test.assert_eq(class_of(pqencode.plain_byte_array_at(page, whole(page), 1)), "incomplete")
+
+    test.case("asking for two spans of a one-value page runs out in the length")
+    test.assert_eq(class_of(pqencode.plain_byte_array_spans(page, whole(page), 2)), "incomplete")
+
+    test.case("a length that runs past the span fails the walk too")
+    let cut = hex("09000000686869")
+    test.assert_eq(class_of(pqencode.plain_byte_array_spans(cut, whole(cut), 1)), "incomplete")
+
+@test
+fn test_a_hybrid_run_header_that_contradicts_the_format_is_refused() [io]
+    test.case("a bit width past 64 is corrupt")
+    let run = hex("0a05")
+    test.assert_eq(class_of(pqencode.rle_runs(run, whole(run), 65, 5)), "corrupt")
+    test.assert_eq(class_of(pqencode.rle_runs(run, whole(run), 0 - 1, 5)), "corrupt")
+
+    test.case("a bit-packed run of zero groups is corrupt")
+    let zero_groups = hex("01")
+    test.assert_eq(class_of(pqencode.rle_runs(zero_groups, whole(zero_groups), 2, 5)), "corrupt")
+
+    test.case("a bit-packed run of two billion groups is corrupt")
+    // header varint ffffffff0f = 2^32 - 1, whose low bit is 1 and whose group count is 2^31 - 1
+    let huge = hex("ffffffff0f")
+    test.assert_eq(class_of(pqencode.rle_runs(huge, whole(huge), 2, 5)), "corrupt")
+
+    test.case("a run-length run of zero values is corrupt")
+    let zero_run = hex("0005")
+    test.assert_eq(class_of(pqencode.rle_runs(zero_run, whole(zero_run), 3, 5)), "corrupt")
+
+@test
+fn test_a_hybrid_stream_that_stops_short_is_incomplete() [io]
+    test.case("a bit-packed run of five two-bit values needs two bytes and has one")
+    let packed = hex("034b")
+    test.assert_eq(class_of(pqencode.rle_runs(packed, whole(packed), 2, 5)), "incomplete")
+
+    test.case("a run-length run with no value byte")
+    let rle = hex("0a")
+    test.assert_eq(class_of(pqencode.rle_runs(rle, whole(rle), 8, 5)), "incomplete")
+
+    test.case("a stream that ends before the count is reached")
+    let one = hex("0a05")
+    test.assert_eq(class_of(pqencode.rle_runs(one, whole(one), 3, 9)), "incomplete")
+
+    test.case("a level stream with fewer than four length bytes")
+    let few = hex("0200")
+    test.assert_eq(class_of(pqencode.rle_decode_levels(few, 0, 3, 5)), "incomplete")
+
+    test.case("a level stream whose length runs past the page")
+    let long = hex("ff0000000a05")
+    test.assert_eq(class_of(pqencode.rle_decode_levels(long, 0, 3, 5)), "incomplete")
+
+    test.case("an index stream with no bit-width byte")
+    let none = hex("00")
+    test.assert_eq(class_of(pqencode.rle_index_bit_width(none, arrowbuf.buffer(0, 0))), "incomplete")
+    test.assert_eq(class_of(pqencode.rle_decode_indices(none, arrowbuf.buffer(0, 0), 5)), "incomplete")
+
+    test.case("an index stream that declares a bit width past 32 is corrupt")
+    let wide = hex("210a03")
+    test.assert_eq(class_of(pqencode.rle_index_bit_width(wide, whole(wide))), "corrupt")
+
+@test
+fn test_a_delta_header_that_contradicts_the_format_is_corrupt() [io]
+    test.case("a block size of zero")
+    let zero = hex("0004050200")
+    test.assert_eq(class_of(pqencode.delta_binary_decode(zero, whole(zero), 5)), "corrupt")
+
+    test.case("a block that does not divide into miniblocks of a multiple of eight values")
+    // block 100 = 0x64 in four miniblocks of 25 values
+    let odd = hex("6404050200")
+    test.assert_eq(class_of(pqencode.delta_binary_decode(odd, whole(odd), 5)), "corrupt")
+
+    test.case("a header total that is not the page's value count")
+    let total = hex("8001040602")
+    test.assert_eq(class_of(pqencode.delta_binary_decode(total, whole(total), 5)), "corrupt")
+
+    test.case("a miniblock bit width past 64")
+    // count 5, first 1, min delta 1, widths 41 00 00 00 (65, 0, 0, 0)
+    let wide = hex("8001040502" + "02" + "41000000")
+    test.assert_eq(class_of(pqencode.delta_binary_decode(wide, whole(wide), 5)), "corrupt")
+
+@test
+fn test_a_delta_stream_that_stops_short_is_incomplete() [io]
+    test.case("a header cut inside a varint")
+    let cut = hex("80")
+    test.assert_eq(class_of(pqencode.delta_binary_decode(cut, whole(cut), 5)), "incomplete")
+
+    test.case("a varint of eleven continuation bytes")
+    let long = hex("80808080808080808080808080")
+    test.assert_eq(class_of(pqencode.delta_binary_decode(long, whole(long), 5)), "incomplete")
+
+    test.case("the four miniblock widths cut to two bytes")
+    let widths = hex("8001040502" + "02" + "0000")
+    test.assert_eq(class_of(pqencode.delta_binary_decode(widths, whole(widths), 5)), "incomplete")
+
+    test.case("a miniblock of width 8 with none of its 32 bytes")
+    let body = hex("8001040502" + "02" + "08000000")
+    test.assert_eq(class_of(pqencode.delta_binary_decode(body, whole(body), 5)), "incomplete")
+
+    test.case("a count of zero is an empty list and needs no block")
+    let empty = hex("8001040000")
+    match pqencode.delta_binary_decode(empty, whole(empty), 0)
+        Ok(xs) => test.assert_eq(list.len(xs), 0)
+        Err(_) => test.assert(false)
+
+@test
+fn test_a_delta_byte_array_page_that_lies_about_its_lengths_is_incomplete() [io]
+    test.case("a DELTA_LENGTH length of minus one")
+    // count 1, first zigzag(-1) = 01
+    let neg = hex("8001040101")
+    test.assert_eq(class_of(pqencode.delta_length_decode(neg, whole(neg), 1)), "incomplete")
+
+    test.case("a DELTA_LENGTH length of five with no bytes behind it")
+    let past = hex("800104010a")
+    test.assert_eq(class_of(pqencode.delta_length_decode(past, whole(past), 1)), "incomplete")
+
+    test.case("a DELTA_BYTE_ARRAY prefix longer than the previous value")
+    // prefix length 3 (zigzag 06) on the first value, suffix length 0
+    let prefix = hex("8001040106" + "8001040100")
+    test.assert_eq(class_of(pqencode.delta_byte_array_decode(prefix, whole(prefix), 1)), "incomplete")
+
+    test.case("a DELTA_BYTE_ARRAY suffix with none of its bytes")
+    // prefix length 0, suffix length 2 (zigzag 04), no suffix bytes
+    let suffix = hex("8001040100" + "8001040104")
+    test.assert_eq(class_of(pqencode.delta_byte_array_decode(suffix, whole(suffix), 1)), "incomplete")
+
+@test
+fn test_byte_stream_split_refuses_a_bad_width_a_short_page_and_a_small_destination() [io]
+    let page = hex("00000000c0003f40")
+
+    test.case("a width of zero or a negative count is a bad type length")
+    var a = room(8)
+    test.assert_eq(class_of(pqencode.byte_stream_split_into(page, whole(page), 0, 2, var a)), "corrupt")
+    var b = room(8)
+    test.assert_eq(class_of(pqencode.byte_stream_split_into(page, whole(page), 4, 0 - 1, var b)), "corrupt")
+
+    test.case("four streams of three bytes need twelve and the page has eight")
+    var c = room(16)
+    test.assert_eq(class_of(pqencode.byte_stream_split_into(page, whole(page), 4, 3, var c)), "incomplete")
+
+    test.case("a destination of four bytes cannot take eight")
+    var d = room(4)
+    test.assert_eq(class_of(pqencode.byte_stream_split_into(page, whole(page), 4, 2, var d)), "unavailable")
+
+@test
+fn test_the_writers_refuse_the_wrong_type_and_a_destination_too_small() [io]
+    test.case("a boolean is not written as an integer, nor an integer as a float")
+    var a = room(16)
+    test.assert_eq(class_of(pqencode.plain_write_ints([1], PqBoolean, var a)), "unavailable")
+    var b = room(16)
+    test.assert_eq(class_of(pqencode.plain_write_floats([1.0], PqInt32, var b)), "unavailable")
+
+    test.case("two INT64 do not fit in eight bytes")
+    var c = room(8)
+    test.assert_eq(class_of(pqencode.plain_write_ints([1, 2], PqInt64, var c)), "unavailable")
+
+    test.case("a FLOAT does not fit in two bytes")
+    var d = room(2)
+    test.assert_eq(class_of(pqencode.plain_write_floats([1.0], PqFloat, var d)), "unavailable")
+
+    test.case("nine booleans do not fit in one byte")
+    var e = room(1)
+    test.assert_eq(class_of(pqencode.plain_write_bools([true, true, true, true, true, true, true, true, true], var e)),
+        "unavailable")
+
+    test.case("a byte array and its length do not fit in five bytes")
+    var f = room(5)
+    test.assert_eq(class_of(pqencode.plain_write_byte_arrays([bytes.from_str("hi")], var f)), "unavailable")
+
+    test.case("a bit width past 32 is refused by both hybrid framings")
+    var g = room(32)
+    test.assert_eq(class_of(pqencode.rle_write_indices([1], 33, var g)), "corrupt")
+    var h = room(32)
+    test.assert_eq(class_of(pqencode.rle_write_levels([1], 33, var h)), "corrupt")
+    var i = room(32)
+    test.assert_eq(class_of(pqencode.rle_write_levels([1], 0 - 1, var i)), "corrupt")
+
+    test.case("a destination too small for the stream is unavailable")
+    var j = room(1)
+    test.assert_eq(class_of(pqencode.rle_write_indices([1, 2, 3], 2, var j)), "unavailable")
+    var k = room(4)
+    test.assert_eq(class_of(pqencode.rle_write_levels([1, 2, 3], 2, var k)), "unavailable")
+
+    test.case("the writer set is PLAIN, RLE_DICTIONARY and RLE")
+    test.assert(pqencode.is_writable(PqPlain))
+    test.assert(pqencode.is_writable(PqRleDictionary))
+    test.assert(pqencode.is_writable(PqRle))
+    test.assert(pqencode.is_writable(PqDeltaBinaryPacked) == false)
+    test.assert_eq(list.len(pqencode.writable_encodings()), 3)
+
+@test
+fn test_eight_booleans_fill_a_byte_and_nine_start_a_second() [io]
+    test.case("eight booleans, the odd ones set, are 0xaa")
+    var a = room(4)
+    match pqencode.plain_write_bools([false, true, false, true, false, true, false, true], var a)
+        Ok(n)  =>
+            test.assert_eq(n, 1)
+            test.assert_eq(landed(var a, 1), "aa")
+        Err(_) => test.assert(false)
+
+    test.case("nine booleans put the ninth in bit 0 of byte 1")
+    var b = room(4)
+    match pqencode.plain_write_bools([true, true, true, true, true, true, true, true, true], var b)
+        Ok(n)  =>
+            test.assert_eq(n, 2)
+            test.assert_eq(landed(var b, 2), "ff01")
+        Err(_) => test.assert(false)
+
+@test
+fn test_a_run_of_eight_or_more_equal_values_is_written_as_one_run_length_run() [io]
+    test.case("a hundred 3s at two bits: width byte, varint 200, one value byte")
+    var a = room(32)
+    let threes = [3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+                  3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+                  3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+                  3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+                  3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3]
+    match pqencode.rle_write_indices(threes, 2, var a)
+        Ok(n)  =>
+            test.assert_eq(n, 4)
+            test.assert_eq(landed(var a, 4), "02c80103")
+        Err(_) => test.assert(false)
+
+    test.case("a short value, a long run and a short tail read back as written")
+    var vs: [Int] = [1, 2, 3, 0]
+    for _ in 0..20
+        list.push(vs, 2)
+    list.push(vs, 1)
+    list.push(vs, 0)
+    list.push(vs, 1)
+    var b = room(64)
+    match pqencode.rle_write_indices(vs, 2, var b)
+        Err(_) => test.assert(false)
+        Ok(n)  =>
+            let page = bytes.slice(b.finish(), 0, n)
+            match pqencode.rle_decode_indices(page, whole(page), list.len(vs))
+                Err(_) => test.assert(false)
+                Ok(xs) =>
+                    test.assert_eq(list.len(xs), 27)
+                    test.assert_eq(xs[2], 3)
+                    test.assert_eq(xs[10], 2)
+                    test.assert_eq(xs[26], 1)
+
+    test.case("levels written with a run read back through the level framing")
+    var c = room(64)
+    match pqencode.rle_write_levels([1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0], 1, var c)
+        Err(_) => test.assert(false)
+        Ok(n)  =>
+            let page = bytes.slice(c.finish(), 0, n)
+            match pqencode.rle_decode_levels(page, 0, 1, 12)
+                Err(_) => test.assert(false)
+                Ok(p)  =>
+                    test.assert_eq(list.len(p.0), 12)
+                    test.assert_eq(p.0[1], 0)
+                    test.assert_eq(p.0[5], 1)
+                    test.assert_eq(p.0[11], 0)
+                    test.assert_eq(p.1, n)
+
+@test
+fn test_a_float_is_narrowed_to_binary32_with_ties_to_even_and_widened_back() [io]
+    // Doubles are built from their bits: 1 + 2^-25 * 3 is above the midpoint
+    // of two binary32 neighbours, 1 + 2^-24 is exactly on one (ties to the
+    // even 1.0), and 1 + 3 * 2^-24 is on another (ties to the even 1 + 2^-22).
+    let above = float.from_bits(0x3FF0000018000000)
+    let tie_even = float.from_bits(0x3FF0000010000000)
+    let tie_odd = float.from_bits(0x3FF0000030000000)
+    let inf = float.from_bits(0x7FF0000000000000)
+    let nan = float.from_bits(0x7FF8000000000000)
+    let neg_inf = float.from_bits(0xFFF0000000000000)
+    let sub = 1.0e-40
+    let big = 1.0e39
+    let tiny = 1.0e-50
+    var dst = room(64)
+    match pqencode.plain_write_floats([above, tie_even, tie_odd, inf, nan, neg_inf, sub, big, tiny, 0.0 - big], PqFloat, var dst)
+        Err(_) => test.assert(false)
+        Ok(n)  =>
+            test.assert_eq(n, 40)
+            let all = bytes.slice(dst.finish(), 0, 40)
+            test.assert_eq(bytes.to_hex(all),
+                "0100803f" + "0000803f" + "0200803f" + "0000807f" + "0000c07f"
+                + "000080ff" + "c2160100" + "0000807f" + "00000000" + "000080ff")
+
+    test.case("a binary32 infinity, NaN and signed zero widen to the binary64 ones")
+    let special = hex("0000807f" + "0000c07f" + "00000080")
+    match pqencode.plain_float_at(special, whole(special), PqFloat, 0)
+        Ok(v)  => test.assert_eq(float.to_bits(v), 0x7FF0000000000000)
+        Err(_) => test.assert(false)
+    match pqencode.plain_float_at(special, whole(special), PqFloat, 1)
+        Ok(v)  => test.assert_eq(float.to_bits(v), 0x7FF8000000000000)
+        Err(_) => test.assert(false)
+    match pqencode.plain_float_at(special, whole(special), PqFloat, 2)
+        Ok(v)  =>
+            test.assert(v == 0.0)
+            test.assert_eq(float.to_bits(v) >>> 63, 1)
+        Err(_) => test.assert(false)
+
+    test.case("the binary32 subnormal 0x000116c2 widens to about 1e-40")
+    let s = hex("c2160100")
+    match pqencode.plain_float_at(s, whole(s), PqFloat, 0)
+        Ok(v)  =>
+            test.assert(v > 9.9999e-41)
+            test.assert(v < 1.00001e-40)
+        Err(_) => test.assert(false)

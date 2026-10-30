@@ -14,6 +14,8 @@
 use std.test
 use std.list
 use pqmeta
+use pqthrift
+use pqfault
 use arrowbuf
 use pqencode
 use pqtype
@@ -264,3 +266,332 @@ fn test_a_codec_is_named_and_numbered_as_the_footer_spells_it() [io]
     match pqmeta.codec_of_code(99)
         Ok(_)  => test.assert(false)
         Err(_) => test.assert(true)
+
+// ── Footers written and read back ───────────────────────────────────
+
+// A schema element with a converted type, a logical type and a field id.
+fn annotated(name: Str, converted: PqConverted, logical: PqLogical,
+             field_id: Int) -> PqSchemaElement
+    PqSchemaElement { name: name, repetition: PqOptional, physical: PqInt32, type_length: 0,
+                      converted: converted, logical: logical, children: [], field_id: field_id }
+
+// A footer whose schema is the given leaves under one root, and nothing else.
+fn leaves_footer(leaves: [PqSchemaElement]) -> PqFileMeta
+    let root = element("schema", PqRequired, PqInt64, leaves)
+    PqFileMeta { version: 2, schema: PqSchema { root: root, columns: [] }, num_rows: 0, row_groups: [],
+                 key_value_metadata: [], created_by: "parquet-nv test" }
+
+// A footer written into a buffer and read back.
+fn round_trip(m: PqFileMeta) -> Result<PqFileMeta, PqFault>
+    var dst = bytes.cursor_le(bytes.zeros(pqmeta.footer_size_bound(m)))
+    let n = pqmeta.write_footer(m, var dst)!
+    pqmeta.read_footer(dst.finish(), 0, n)
+
+@test
+fn test_every_converted_type_survives_a_footer() [io]
+    let all = [PqConvUtf8, PqConvMap, PqConvMapKeyValue, PqConvList, PqConvEnum, PqConvDecimal, PqConvDate,
+               PqConvTimeMillis, PqConvTimeMicros, PqConvTimestampMillis, PqConvTimestampMicros, PqConvUint8,
+               PqConvUint16, PqConvUint32, PqConvUint64, PqConvInt8, PqConvInt16, PqConvInt32, PqConvInt64,
+               PqConvJson, PqConvBson, PqConvInterval]
+    var leaves: [PqSchemaElement] = []
+    for i in 0..list.len(all)
+        list.push(leaves, annotated("c${i}", all[i], PqLogNone, i))
+    match round_trip(leaves_footer(leaves))
+        Err(_) => test.assert(false)
+        Ok(m)  =>
+            let kids = m.schema.root.children
+            test.assert_eq(list.len(kids), list.len(all))
+            for i in 0..list.len(all)
+                test.case("converted type ${i} and its field id come back")
+                test.assert(kids[i].converted == all[i])
+                test.assert_eq(kids[i].field_id, i)
+
+@test
+fn test_every_logical_type_survives_a_footer() [io]
+    let all = [PqLogString, PqLogMap, PqLogList, PqLogEnum, PqLogDecimal(9, 2), PqLogDate,
+               PqLogTime(true, PqMillis), PqLogTime(false, PqMicros), PqLogTimestamp(true, PqNanos),
+               PqLogTimestamp(false, PqMillis), PqLogInteger(16, false), PqLogInteger(64, true),
+               PqLogUnknown("UNKNOWN"), PqLogJson, PqLogBson, PqLogUuid, PqLogFloat16]
+    var leaves: [PqSchemaElement] = []
+    for i in 0..list.len(all)
+        list.push(leaves, annotated("l${i}", PqConvNone, all[i], 0 - 1))
+    match round_trip(leaves_footer(leaves))
+        Err(_) => test.assert(false)
+        Ok(m)  =>
+            let kids = m.schema.root.children
+            test.assert_eq(list.len(kids), list.len(all))
+            for i in 0..list.len(all)
+                test.case("logical type ${i} comes back as it went")
+                test.assert(kids[i].logical == all[i])
+
+// A footer of one INT64 leaf `x` whose extra thrift fields are `extra`, after the name.
+fn one_leaf(extra: Str) -> Bytes
+    hex("1502" + "192c" + "48" + "06" + "736368656d61" + "1502" + "00"
+        + "1504" + "2500" + "180178" + extra + "00" + "1600" + "190c" + "00")
+
+fn first_leaf(src: Bytes) -> Result<PqSchemaElement, PqFault>
+    let m = pqmeta.read_footer(src, 0, bytes.len(src))!
+    Ok(m.schema.root.children[0])
+
+@test
+fn test_a_schema_element_keeps_its_field_id_and_steps_over_fields_it_does_not_know() [io]
+    test.case("field 9 is the field id")
+    match first_leaf(one_leaf("55" + "0e"))
+        Ok(e)  => test.assert_eq(e.field_id, 7)
+        Err(_) => test.assert(false)
+
+    test.case("a field this reader has never heard of is skipped")
+    match first_leaf(one_leaf("75" + "00"))
+        Ok(e)  => test.assert_eq(e.name, "x")
+        Err(_) => test.assert(false)
+
+    test.case("a converted type code nobody defined reads as none")
+    match first_leaf(one_leaf("25" + "c601"))
+        Ok(e)  => test.assert(e.converted == PqConvNone)
+        Err(_) => test.assert(false)
+
+    test.case("a DECIMAL converted type with scale and precision reads as a decimal logical type")
+    match first_leaf(one_leaf("25" + "0a" + "15" + "04" + "15" + "12"))
+        Ok(e)  =>
+            test.assert(e.converted == PqConvDecimal)
+            test.assert(e.logical == PqLogDecimal(9, 2))
+        Err(_) => test.assert(false)
+
+@test
+fn test_a_logical_type_member_this_reader_does_not_know_is_kept_by_number() [io]
+    test.case("member 99")
+    match first_leaf(one_leaf("6c" + "0cc601" + "00" + "00"))
+        Ok(e)  => test.assert(e.logical == PqLogUnknown("LOGICAL_TYPE_99"))
+        Err(_) => test.assert(false)
+
+    test.case("a decimal with a field after its precision")
+    match first_leaf(one_leaf("6c" + "5c" + "1504" + "1512" + "1500" + "00" + "00"))
+        Ok(e)  => test.assert(e.logical == PqLogDecimal(9, 2))
+        Err(_) => test.assert(false)
+
+    test.case("a time with a field after its unit")
+    match first_leaf(one_leaf("6c" + "7c" + "11" + "2c" + "1c" + "00" + "00" + "1500" + "00" + "00"))
+        Ok(e)  => test.assert(e.logical == PqLogTime(true, PqMillis))
+        Err(_) => test.assert(false)
+
+    test.case("an integer with a field after its signedness")
+    match first_leaf(one_leaf("6c" + "ac" + "13" + "08" + "11" + "1500" + "00" + "00"))
+        Ok(e)  => test.assert(e.logical == PqLogInteger(8, true))
+        Err(_) => test.assert(false)
+
+    test.case("an integer whose bit width is cut off by the end of the footer")
+    let cut = hex("1502" + "192c" + "48" + "06" + "736368656d61" + "1502" + "00"
+                  + "1504" + "2500" + "180178" + "6c" + "ac" + "13")
+    match pqmeta.read_footer(cut, 0, bytes.len(cut))
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+@test
+fn test_a_footer_with_a_version_this_reader_does_not_know_is_refused() [io]
+    let src = hex("1506" + "192c" + "48" + "06" + "736368656d61" + "1502" + "00"
+                  + "1504" + "2500" + "180178" + "00" + "1600" + "190c" + "00")
+    match pqmeta.read_footer(src, 0, bytes.len(src))
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+@test
+fn test_a_key_value_entry_steps_over_fields_it_does_not_know() [io]
+    let src = hex("1502" + "192c" + "48" + "06" + "736368656d61" + "1502" + "00"
+                  + "1504" + "2500" + "180178" + "00" + "1600" + "190c" + "191c" + "18016b" + "2500" + "00" + "00")
+    match pqmeta.read_footer(src, 0, bytes.len(src))
+        Err(_) => test.assert(false)
+        Ok(m)  =>
+            test.assert_eq(list.len(m.key_value_metadata), 1)
+            test.assert_eq(m.key_value_metadata[0].key, "k")
+            test.assert(m.key_value_metadata[0].has_value == false)
+
+@test
+fn test_statistics_are_read_with_every_field_the_format_has() [io]
+    // max "ab", min "aa", 3 nulls, 5 distinct, max_value "b", min_value "a", both exact flags, one unknown field
+    let src = hex("18026162" + "18026161" + "1606" + "160a" + "180162" + "180161" + "11" + "12" + "1500" + "00")
+    match pqmeta.read_stats(src, pqthrift.cursor(0))
+        Err(_) => test.assert(false)
+        Ok(p)  =>
+            let s = p.1
+            test.assert(s.has_min and s.has_max and s.has_min_value and s.has_max_value)
+            test.assert_eq(s.null_count, 3)
+            test.assert_eq(s.distinct_count, 5)
+            test.assert(s.has_distinct_count)
+            test.assert(s.is_max_value_exact)
+            test.assert(s.is_min_value_exact == false)
+
+@test
+fn test_a_page_location_steps_over_fields_it_does_not_know() [io]
+    let src = hex("19" + "1c" + "1608" + "15c801" + "1600" + "1500" + "00" + "00")
+    match pqmeta.read_offset_index(src, 0, bytes.len(src))
+        Err(_) => test.assert(false)
+        Ok(ls) => test.assert_eq(ls[0].compressed_page_size, 100)
+
+@test
+fn test_statistics_with_every_field_survive_a_footer() [io]
+    let body = hex("0102" + "0304" + "0506" + "0708")
+    let s = PqStats { min_span: arrowbuf.buffer(0, 2), max_span: arrowbuf.buffer(2, 2), has_min: true,
+                      has_max: true, min_value_span: arrowbuf.buffer(4, 2), max_value_span: arrowbuf.buffer(6, 2),
+                      has_min_value: true, has_max_value: true, null_count: 3, has_null_count: true,
+                      distinct_count: 5, has_distinct_count: true, is_max_value_exact: true,
+                      is_min_value_exact: true, body: body }
+    let ch = PqColumnChunk { path: "x", physical: PqInt64, codec: PqZstd, num_values: 10,
+                             total_uncompressed_size: 80, total_compressed_size: 40, data_page_offset: 4,
+                             dictionary_page_offset: 0 - 1, offset_index_offset: 0 - 1, offset_index_length: 0,
+                             column_index_offset: 0 - 1, column_index_length: 0, encodings: [PqPlain],
+                             stats: s, has_stats: true }
+    let g = PqRowGroup { columns: [ch], num_rows: 10, total_byte_size: 80, file_offset: 0 - 1, ordinal: 0 }
+    let base = leaves_footer([element("x", PqRequired, PqInt64, [])])
+    let m = PqFileMeta { version: 2, schema: base.schema, num_rows: 10, row_groups: [g],
+                         key_value_metadata: [], created_by: "t" }
+    match round_trip(m)
+        Err(_) => test.assert(false)
+        Ok(r)  =>
+            let back = r.row_groups[0].columns[0].stats
+            test.assert(back.has_min and back.has_max and back.has_min_value and back.has_max_value)
+            test.assert_eq(back.distinct_count, 5)
+            test.assert(back.has_distinct_count)
+            test.assert_eq(bytes.to_hex(bytes.slice(back.body, back.min_span.start,
+                                                    back.min_span.start + back.min_span.len)),
+                                                    "0102")
+
+// ── Statistics that cannot be ordered ───────────────────────────────
+
+// Statistics whose unsigned-ordering bounds are the two given values.
+fn bounded(low: Bytes, high: Bytes) -> PqStats
+    PqStats { min_span: arrowbuf.buffer(0, 0), max_span: arrowbuf.buffer(0, 0), has_min: false,
+              has_max: false, min_value_span: arrowbuf.buffer(0, bytes.len(low)),
+              max_value_span: arrowbuf.buffer(bytes.len(low), bytes.len(high)), has_min_value: true,
+              has_max_value: true, null_count: 0, has_null_count: true, distinct_count: 0,
+              has_distinct_count: false, is_max_value_exact: true, is_min_value_exact: true,
+              body: bytes.concat([low, high]) }
+
+@test
+fn test_a_range_is_ruled_out_only_when_the_bounds_can_be_ordered() [io]
+    test.case("INT32: bounds -1 and 10 do not hold 11, nor anything below -1, but hold 5")
+    let ints = bounded(hex("ffffffff"), hex("0a000000"))
+    test.assert(pqmeta.may_overlap(ints, PqInt32, hex("05000000"), hex("05000000"), ""))
+    test.assert(pqmeta.may_overlap(ints, PqInt32, hex("0b000000"), hex("0b000000"), "") == false)
+    test.assert(pqmeta.may_overlap(ints, PqInt32, hex("fcffffff"), hex("fdffffff"), "") == false)
+
+    test.case("a value of the wrong width cannot be compared, so it is not ruled out")
+    test.assert(pqmeta.may_overlap(ints, PqInt32, hex("05"), hex("05"), ""))
+    test.assert(pqmeta.may_overlap(bounded(hex("0100000000000000"), hex("0900000000000000")), PqInt64,
+                                   hex("05"), hex("05"), ""))
+    test.assert(pqmeta.may_overlap(bounded(hex("0100000000000000"), hex("0900000000000000")), PqDouble,
+                                   hex("05"), hex("05"), ""))
+    test.assert(pqmeta.may_overlap(bounded(hex("0000803f"), hex("00000040")), PqFloat, hex("05"), hex("05"), ""))
+
+    test.case("FLOAT: bounds 1.0 and 2.0 hold 1.5 and not 3.0 nor 0.5")
+    let floats = bounded(hex("0000803f"), hex("00000040"))
+    test.assert(pqmeta.may_overlap(floats, PqFloat, hex("0000c03f"), hex("0000c03f"), ""))
+    test.assert(pqmeta.may_overlap(floats, PqFloat, hex("00004040"), hex("00004040"), "") == false)
+    test.assert(pqmeta.may_overlap(floats, PqFloat, hex("0000003f"), hex("0000003f"), "") == false)
+
+    test.case("a high end of the wrong width is not ruled out by the low bound either")
+    test.assert(pqmeta.may_overlap(floats, PqFloat, hex("0000c03f"), hex("05"), ""))
+
+    test.case("a FIXED_LEN_BYTE_ARRAY and a BYTE_ARRAY compare as unsigned bytes, a prefix first")
+    let flba = bounded(hex("0102"), hex("0304"))
+    test.assert(pqmeta.may_overlap(flba, PqFixedLenByteArray, hex("0203"), hex("0203"), ""))
+    test.assert(pqmeta.may_overlap(flba, PqFixedLenByteArray, hex("0506"), hex("0506"), "") == false)
+    let strings = bounded(hex("6162"), hex("616263"))
+    test.assert(pqmeta.may_overlap(strings, PqByteArray, hex("6162"), hex("6162"), ""))
+    test.assert(pqmeta.may_overlap(strings, PqByteArray, hex("616264"), hex("616264"), "") == false)
+
+    test.case("an INT96 has no order, so nothing is ruled out")
+    test.assert(pqmeta.may_overlap(ints, PqInt96, hex("05000000"), hex("05000000"), ""))
+
+@test
+fn test_statistics_that_contradict_themselves_are_reported() [io]
+    test.case("a negative distinct count")
+    let neg = PqStats { min_span: arrowbuf.buffer(0, 0), max_span: arrowbuf.buffer(0, 0), has_min: false,
+                        has_max: false, min_value_span: arrowbuf.buffer(0, 0),
+                        max_value_span: arrowbuf.buffer(0, 0), has_min_value: false, has_max_value: false,
+                        null_count: 0, has_null_count: false, distinct_count: 0 - 1, has_distinct_count: true,
+                        is_max_value_exact: false, is_min_value_exact: false, body: bytes.zeros(0) }
+    test.assert_eq(list.len(pqmeta.check_stats(neg, PqInt64, 10, "x")), 1)
+
+@test
+fn test_a_fixed_width_byte_array_has_orderable_bounds_like_a_byte_array() [io]
+    test.assert(pqmeta.stats_are_trustworthy(bounded(hex("0102"), hex("0304")), PqFixedLenByteArray, ""))
+
+@test
+fn test_a_footer_is_checked_against_its_schema_and_its_chunks() [io]
+    let good = a_footer()
+
+    test.case("a repeated root")
+    let bad_root = element("schema", PqRepeated, PqInt64, [element("qty", PqRequired, PqInt64, [])])
+    let repeated = PqFileMeta { version: 2, schema: PqSchema { root: bad_root, columns: [] }, num_rows: 0,
+                                row_groups: [], key_value_metadata: [], created_by: "" }
+    test.assert(list.len(pqmeta.check_footer(repeated)) > 0)
+
+    test.case("a row group with fewer chunks than the schema has leaves")
+    let short = PqRowGroup { columns: [good.row_groups[0].columns[0]], num_rows: 1000, total_byte_size: 5000,
+                             file_offset: 0 - 1, ordinal: 0 }
+    let m1 = PqFileMeta { version: 2, schema: good.schema, num_rows: 1000, row_groups: [short],
+                          key_value_metadata: [], created_by: "" }
+    test.assert(list.len(pqmeta.check_footer(m1)) > 0)
+
+    test.case("a chunk whose path is not a column")
+    let stray = chunk("nope", PqInt64, 3004, 0 - 1, 2000)
+    let lost = PqRowGroup { columns: [good.row_groups[0].columns[0], stray], num_rows: 1000, total_byte_size: 5000,
+                            file_offset: 0 - 1, ordinal: 0 }
+    let m2 = PqFileMeta { version: 2, schema: good.schema, num_rows: 1000, row_groups: [lost],
+                          key_value_metadata: [], created_by: "" }
+    test.assert(list.len(pqmeta.check_footer(m2)) > 0)
+
+    test.case("a chunk whose statistics claim more nulls than it has values")
+    let lying = PqStats { min_span: arrowbuf.buffer(0, 0), max_span: arrowbuf.buffer(0, 0), has_min: false,
+                          has_max: false, min_value_span: arrowbuf.buffer(0, 0),
+                          max_value_span: arrowbuf.buffer(0, 0), has_min_value: false, has_max_value: false,
+                          null_count: 5000, has_null_count: true, distinct_count: 0, has_distinct_count: false,
+                          is_max_value_exact: false, is_min_value_exact: false, body: bytes.zeros(0) }
+    let c0 = good.row_groups[0].columns[0]
+    let c1 = PqColumnChunk { path: c0.path, physical: c0.physical, codec: c0.codec, num_values: c0.num_values,
+                             total_uncompressed_size: c0.total_uncompressed_size,
+                             total_compressed_size: c0.total_compressed_size, data_page_offset: c0.data_page_offset,
+                             dictionary_page_offset: c0.dictionary_page_offset, offset_index_offset: 0 - 1,
+                             offset_index_length: 0, column_index_offset: 0 - 1, column_index_length: 0,
+                             encodings: c0.encodings, stats: lying, has_stats: true }
+    let liar = PqRowGroup { columns: [c1, good.row_groups[0].columns[1]], num_rows: 1000, total_byte_size: 5000,
+                            file_offset: 0 - 1, ordinal: 0 }
+    let m3 = PqFileMeta { version: 2, schema: good.schema, num_rows: 1000, row_groups: [liar],
+                          key_value_metadata: [], created_by: "" }
+    test.assert(list.len(pqmeta.check_footer(m3)) > 0)
+
+@test
+fn test_every_codec_number_names_the_codec_it_was_made_from() [io]
+    let all = [PqUncompressed, PqSnappy, PqGzip, PqLzo, PqBrotli, PqLz4, PqZstd, PqLz4Raw]
+    for i in 0..list.len(all)
+        test.case("codec ${i}")
+        test.assert_eq(pqmeta.codec_code(all[i]), i)
+        match pqmeta.codec_of_code(i)
+            Ok(c)  => test.assert(c == all[i])
+            Err(_) => test.assert(false)
+        test.assert(str.len(pqmeta.codec_name(all[i])) > 0)
+
+@test
+fn test_a_chunk_starts_at_its_dictionary_page_when_it_has_one() [io]
+    test.assert_eq(pqmeta.chunk_start(chunk("a", PqInt64, 1004, 4, 3000)), 4)
+    test.assert_eq(pqmeta.chunk_start(chunk("a", PqInt64, 1004, 0 - 1, 3000)), 1004)
+    test.assert_eq(pqmeta.chunk_range(chunk("a", PqInt64, 1004, 4, 3000)).len, 3000)
+
+@test
+fn test_a_run_of_i32_fields_is_the_same_bytes_as_the_fields_written_one_by_one() [io]
+    var run = bytes.cursor_le(bytes.zeros(16))
+    var single = bytes.cursor_le(bytes.zeros(16))
+    match pqmeta.w_i32_run(pqthrift.writer(), 1, [5, 0 - 1, 300], var run)
+        Err(_) => test.assert(false)
+        Ok(_)  => test.assert(true)
+    match pqmeta.w_i32(pqthrift.writer(), 1, 5, var single)
+        Err(_) => test.assert(false)
+        Ok(w1) =>
+            match pqmeta.w_i32(w1, 2, 0 - 1, var single)
+                Err(_) => test.assert(false)
+                Ok(w2) =>
+                    match pqmeta.w_i32(w2, 3, 300, var single)
+                        Err(_) => test.assert(false)
+                        Ok(_)  => test.assert(true)
+    test.assert_eq(bytes.to_hex(bytes.slice(run.finish(), 0, 7)),
+        bytes.to_hex(bytes.slice(single.finish(), 0, 7)))
