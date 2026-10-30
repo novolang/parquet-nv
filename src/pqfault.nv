@@ -158,6 +158,9 @@ pub enum PqFault
     // The destination cursor has less room than the write needs.
     // Nothing is written when this is answered.
     PqWriteBufferTooSmall(want: Int, have: Int, at: PqWhere)
+    // An Arrow array or schema that arrow-nv refused or that cannot be
+    // stored — `reason` is arrow-nv's own message.
+    PqArrowRefused(reason: Str, at: PqWhere)
     // A caller asked for a column the schema does not have.
     PqNoSuchColumn(path: Str, at: PqWhere)
     // A caller asked for a row group the file does not have.
@@ -243,6 +246,8 @@ impl Error for PqFault
                 "the statistics of ${path} contradict themselves"
             PqWriteBufferTooSmall(want, have, _) =>
                 "the write needs ${want} byte(s) and the destination has ${have}"
+            PqArrowRefused(reason, _) =>
+                "arrow-nv refused: ${reason}"
             PqNoSuchColumn(path, _) =>
                 "the schema has no column ${path}"
             PqNoSuchRowGroup(index, count, _) =>
@@ -264,7 +269,8 @@ pub fn too_short(len: Int) -> PqFault
 pub fn kind_of(f: PqFault) -> PqFaultKind
     match f
         PqRangeShort(_, _, _)            => PqIncomplete
-        PqTooShort(_, _)                 => PqIncomplete
+        PqRangeShort(_, _, _)            => PqIncomplete
+        PqRangeMismatch(_, _, _)         => PqIncomplete
         PqVersionUnsupported(_, _)       => PqUnavailable
         PqUnknownLogicalType(_, _)       => PqUnavailable
         PqEncodingUnsupported(_, _)      => PqUnavailable
@@ -323,6 +329,7 @@ pub fn where_of(f: PqFault) -> PqWhere
         PqDuplicatePath(_, w) => w
         PqBadStatistics(_, w) => w
         PqWriteBufferTooSmall(_, _, w) => w
+        PqArrowRefused(_, w) => w
         PqNoSuchColumn(_, w) => w
         PqNoSuchRowGroup(_, _, w) => w
 
@@ -386,6 +393,7 @@ fn with_where(f: PqFault, w: PqWhere) -> PqFault
         PqDuplicatePath(path, _) => PqDuplicatePath(path, w)
         PqBadStatistics(path, _) => PqBadStatistics(path, w)
         PqWriteBufferTooSmall(want, have, _) => PqWriteBufferTooSmall(want, have, w)
+        PqArrowRefused(reason, _) => PqArrowRefused(reason, w)
         PqNoSuchColumn(path, _) => PqNoSuchColumn(path, w)
         PqNoSuchRowGroup(index, count, _) => PqNoSuchRowGroup(index, count, w)
 

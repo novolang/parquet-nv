@@ -1,8 +1,6 @@
 // pqwrite.nv — the writer: pages, chunks, row groups and a footer, into
 // a cursor the caller sized.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // A PARQUET WRITER IS A BACKWARD DEPENDENCY IN ONE PLACE, AND THE
 // INTERFACE IS SHAPED BY IT.  A page header carries its payload's
 // COMPRESSED size and is written BEFORE the payload — so the payload's
@@ -51,9 +49,15 @@
 // it would be choosing a hash table for its callers.  `dictionary_hint`
 // is the arithmetic that says whether it would have paid.
 
+use std.bytes
+use std.float
+use std.list
 use arrowbuf
 use pqcomp
+use pqencode
+use pqlevel
 use pqmeta
+use pqpage
 use pqtype
 use pqfault
 
@@ -86,6 +90,10 @@ pub struct PqWriter
     created_by: Str
     // Whether the opening magic has been written.
     started: Bool
+    // The chunk being built: its offsets and sizes grow with every page
+    // and become a closed chunk at `close_chunk`.
+    current: PqColumnChunk
+    current_open: Bool
 
 // A writer for a schema.
 //
@@ -97,7 +105,17 @@ pub struct PqWriter
 //     println("${pqcomp.default_config().zstd_level}")
 // ```
 pub fn writer(s: PqSchema, codec: PqCodec, cfg: PqCodecConfig) -> Result<PqWriter, PqFault>
-    todo("parquet-nv.pqwrite.writer")
+    for f in pqtype.check_schema(s)
+        return Err(f)
+    if not list.contains(pqcomp.writable_codecs(), codec)
+        return Err(PqCodecUnavailable(pqmeta.codec_name(codec), pqfault.no_where()))
+    for col in s.columns
+        match col.physical
+            PqInt96 => return Err(PqEncodingUnsupported("INT96", pqfault.in_chunk(0 - 1, col.path, 0 - 1)))
+            _       => 0
+    Ok(PqWriter { schema: s, codec: codec, config: cfg, written: 0, row_groups: [], open_chunks: [],
+                  open_rows: 0, key_value_metadata: [], created_by: "parquet-nv 0.1.0", started: false,
+                  current: blank_chunk(), current_open: false })
 
 // A writer that identifies itself in the footer's `created_by`.
 //
@@ -105,11 +123,19 @@ pub fn writer(s: PqSchema, codec: PqCodec, cfg: PqCodecConfig) -> Result<PqWrite
 // producer-specific, and a file whose producer is anonymous is one a
 // diagnostic tool cannot reason about.
 pub fn with_created_by(w: PqWriter, text: Str) -> PqWriter
-    todo("parquet-nv.pqwrite.with_created_by")
+    PqWriter { schema: w.schema, codec: w.codec, config: w.config, written: w.written,
+               row_groups: w.row_groups, open_chunks: w.open_chunks, open_rows: w.open_rows,
+               key_value_metadata: w.key_value_metadata, created_by: text, started: w.started,
+               current: w.current, current_open: w.current_open }
 
 // A writer carrying a custom metadata entry.
 pub fn with_metadata(w: PqWriter, key: Str, value: Str) -> PqWriter
-    todo("parquet-nv.pqwrite.with_metadata")
+    var kv = list.clone(w.key_value_metadata)
+    list.push(kv, PqKeyValue { key: key, value: value, has_value: true })
+    PqWriter { schema: w.schema, codec: w.codec, config: w.config, written: w.written,
+               row_groups: w.row_groups, open_chunks: w.open_chunks, open_rows: w.open_rows,
+               key_value_metadata: kv, created_by: w.created_by, started: w.started,
+               current: w.current, current_open: w.current_open }
 
 // ── Sizing, before anything is written ──────────────────────────────
 
@@ -120,7 +146,21 @@ pub fn with_metadata(w: PqWriter, key: Str, value: Str) -> PqWriter
 // writer that sized a page buffer at the input's length corrupts on
 // random data.
 pub fn page_scratch_bound(c: PqColumn, count: Int, codec: PqCodec) -> Result<Int, PqFault>
-    todo("parquet-nv.pqwrite.page_scratch_bound")
+    let levels = pqlevel.level_bound(count, c.max_definition_level) + pqlevel.level_bound(count, c.max_repetition_level)
+    let values = match c.physical
+        PqBoolean           => (count + 7) / 8 + 1
+        PqInt32             => 4 * count
+        PqInt64             => 8 * count
+        PqInt96             => 12 * count
+        PqFloat             => 4 * count
+        PqDouble            => 8 * count
+        PqFixedLenByteArray => c.type_length * count
+        // A byte array's width is not known before its values are; the page
+        // writers refuse a page that does not fit rather than overrun.
+        PqByteArray         => 68 * count
+    let raw = levels + values + 16
+    let packed = pqcomp.compress_bound(codec, raw)!
+    Ok(raw + packed + pqpage.header_bound(PqDataPageV1, false))
 
 // An upper bound on the footer for a file with this many row groups and
 // columns.
@@ -128,17 +168,34 @@ pub fn page_scratch_bound(c: PqColumn, count: Int, codec: PqCodec) -> Result<Int
 // Answerable before the first row group is written, because a caller
 // writing into a preallocated region needs to reserve the tail.
 pub fn footer_bound(s: PqSchema, row_groups: Int) -> Int
-    todo("parquet-nv.pqwrite.footer_bound")
+    var n = 64 + 64
+    let (elements, _) = pqtype.flatten_schema(s)
+    for e in elements
+        n = n + 96 + 2 * bytes.len(bytes.from_str(e.name))
+    var per_group = 64
+    for c in s.columns
+        per_group = per_group + 160 + 2 * bytes.len(bytes.from_str(c.path)) + 64 + 2 * stats_cap() + 32
+    n + row_groups * per_group
 
 // ── Writing ─────────────────────────────────────────────────────────
 
 // The opening `PAR1`.
 pub fn write_prologue(w: PqWriter, var dst: Cursor) -> Result<(PqWriter, Int), PqFault>
-    todo("parquet-nv.pqwrite.write_prologue")
+    if w.started
+        return Err(PqBadMagic(true, pqfault.in_footer(w.written)))
+    let have = dst.remaining()
+    if have < 4
+        return Err(PqWriteBufferTooSmall(4, have, pqfault.no_where()))
+    dst.put_bytes(pqmeta.magic())
+    Ok((rebuilt(w, w.written + 4, w.current, w.current_open, true), 4))
 
 // Start a row group.
 pub fn open_row_group(w: PqWriter) -> Result<PqWriter, PqFault>
-    todo("parquet-nv.pqwrite.open_row_group")
+    started(w)!
+    Ok(PqWriter { schema: w.schema, codec: w.codec, config: w.config, written: w.written,
+                  row_groups: w.row_groups, open_chunks: [], open_rows: 0,
+                  key_value_metadata: w.key_value_metadata, created_by: w.created_by,
+                  started: w.started, current: blank_chunk(), current_open: false })
 
 // A chunk's dictionary page, from values the caller already interned.
 //
@@ -148,7 +205,40 @@ pub fn open_row_group(w: PqWriter) -> Result<PqWriter, PqFault>
 pub fn write_dictionary_page(w: PqWriter, c: PqColumn, values: [Bytes], buf: PqPageBuf,
                              var scratch: Cursor,
                              var dst: Cursor) -> Result<(PqWriter, Int), PqFault>
-    todo("parquet-nv.pqwrite.write_dictionary_page")
+    started(w)!
+    var scratch2 = scratch
+    scratch2.seek(0)
+    match c.physical
+        PqByteArray => pqencode.plain_write_byte_arrays(values, var scratch2)!
+        PqFixedLenByteArray =>
+            for v in values
+                if bytes.len(v) != c.type_length
+                    return Err(PqBadTypeLength(bytes.len(v), pqfault.in_chunk(0 - 1, c.path, w.written)))
+                scratch2.put_bytes(v)
+        _ => return Err(PqEncodingUnsupported("dictionary of ${pqtype.physical_name(c.physical)}", pqfault.in_chunk(0 - 1, c.path, w.written)))
+    let raw_len = scratch2.pos()
+    scratch2.seek(0)
+    let raw = scratch2.bytes(raw_len)
+    let packed = pack(w, raw)!
+    var head = bytes.cursor_le(bytes.zeros(pqpage.header_bound(PqDictionaryPage, false)))
+    let dh = PqDictionaryHeader { num_values: list.len(values), encoding: PqPlain, is_sorted: false }
+    let hn = pqpage.write_dictionary_header(dh, bytes.len(packed), raw_len, var head)!
+    let total = hn + bytes.len(packed)
+    let have = dst.remaining()
+    if total > have
+        return Err(PqWriteBufferTooSmall(total, have, pqfault.in_chunk(0 - 1, c.path, w.written)))
+    head.seek(0)
+    dst.put_bytes(head.bytes(hn))
+    dst.put_bytes(packed)
+    var cur = opened(w, c)
+    cur = PqColumnChunk { path: cur.path, physical: cur.physical, codec: cur.codec, num_values: cur.num_values,
+                          total_uncompressed_size: cur.total_uncompressed_size + hn + raw_len,
+                          total_compressed_size: cur.total_compressed_size + total,
+                          data_page_offset: cur.data_page_offset, dictionary_page_offset: w.written,
+                          offset_index_offset: 0 - 1, offset_index_length: 0, column_index_offset: 0 - 1,
+                          column_index_length: 0, encodings: with_encoding(cur.encodings, PqPlain),
+                          stats: cur.stats, has_stats: false }
+    Ok((rebuilt(w, w.written + total, cur, true, true), total))
 
 // A data page of integer values with their levels.
 //
@@ -160,36 +250,107 @@ pub fn write_dictionary_page(w: PqWriter, c: PqColumn, values: [Bytes], buf: PqP
 pub fn write_int_page(w: PqWriter, c: PqColumn, values: [Int], definitions: [Int],
                       repetitions: [Int], buf: PqPageBuf, var scratch: Cursor,
                       var dst: Cursor) -> Result<(PqWriter, Int), PqFault>
-    todo("parquet-nv.pqwrite.write_int_page")
+    started(w)!
+    match c.physical
+        PqInt32 => 0
+        PqInt64 => 0
+        _       => return Err(PqEncodingUnsupported("integer page of ${pqtype.physical_name(c.physical)}", pqfault.in_chunk(0 - 1, c.path, w.written)))
+    let slots = check_levels(w, c, list.len(values), definitions, repetitions)!
+    var s = scratch
+    s.seek(0)
+    put_levels(c, definitions, repetitions, var s)!
+    pqencode.plain_write_ints(values, c.physical, var s)!
+    data_page(w, c, slots, PqPlain, s, var dst)
 
 // A data page of floating-point values.
 pub fn write_float_page(w: PqWriter, c: PqColumn, values: [Float], definitions: [Int],
                         repetitions: [Int], buf: PqPageBuf, var scratch: Cursor,
                         var dst: Cursor) -> Result<(PqWriter, Int), PqFault>
-    todo("parquet-nv.pqwrite.write_float_page")
+    started(w)!
+    match c.physical
+        PqFloat  => 0
+        PqDouble => 0
+        _        => return Err(PqEncodingUnsupported("float page of ${pqtype.physical_name(c.physical)}", pqfault.in_chunk(0 - 1, c.path, w.written)))
+    let slots = check_levels(w, c, list.len(values), definitions, repetitions)!
+    var s = scratch
+    s.seek(0)
+    put_levels(c, definitions, repetitions, var s)!
+    pqencode.plain_write_floats(values, c.physical, var s)!
+    data_page(w, c, slots, PqPlain, s, var dst)
 
 // A data page of boolean values.
 pub fn write_bool_page(w: PqWriter, c: PqColumn, values: [Bool], definitions: [Int],
                        repetitions: [Int], buf: PqPageBuf, var scratch: Cursor,
                        var dst: Cursor) -> Result<(PqWriter, Int), PqFault>
-    todo("parquet-nv.pqwrite.write_bool_page")
+    started(w)!
+    match c.physical
+        PqBoolean => 0
+        _         => return Err(PqEncodingUnsupported("boolean page of ${pqtype.physical_name(c.physical)}", pqfault.in_chunk(0 - 1, c.path, w.written)))
+    let slots = check_levels(w, c, list.len(values), definitions, repetitions)!
+    var s = scratch
+    s.seek(0)
+    put_levels(c, definitions, repetitions, var s)!
+    pqencode.plain_write_bools(values, var s)!
+    data_page(w, c, slots, PqPlain, s, var dst)
 
 // A data page of byte arrays.
 pub fn write_bytes_page(w: PqWriter, c: PqColumn, values: [Bytes], definitions: [Int],
                         repetitions: [Int], buf: PqPageBuf, var scratch: Cursor,
                         var dst: Cursor) -> Result<(PqWriter, Int), PqFault>
-    todo("parquet-nv.pqwrite.write_bytes_page")
+    started(w)!
+    let slots = check_levels(w, c, list.len(values), definitions, repetitions)!
+    var s = scratch
+    s.seek(0)
+    put_levels(c, definitions, repetitions, var s)!
+    match c.physical
+        PqByteArray => pqencode.plain_write_byte_arrays(values, var s)!
+        PqFixedLenByteArray =>
+            for v in values
+                if bytes.len(v) != c.type_length
+                    return Err(PqBadTypeLength(bytes.len(v), pqfault.in_chunk(0 - 1, c.path, w.written)))
+                if s.remaining() < c.type_length
+                    return Err(PqWriteBufferTooSmall(c.type_length, s.remaining(), pqfault.no_where()))
+                s.put_bytes(v)
+        _ => return Err(PqEncodingUnsupported("byte-array page of ${pqtype.physical_name(c.physical)}", pqfault.in_chunk(0 - 1, c.path, w.written)))
+    data_page(w, c, slots, PqPlain, s, var dst)
 
 // A data page of dictionary indices.
 pub fn write_index_page(w: PqWriter, c: PqColumn, indices: [Int], dictionary_size: Int,
                         definitions: [Int], repetitions: [Int], buf: PqPageBuf, var scratch: Cursor,
                         var dst: Cursor) -> Result<(PqWriter, Int), PqFault>
-    todo("parquet-nv.pqwrite.write_index_page")
+    started(w)!
+    for i in indices
+        if i < 0 or i >= dictionary_size
+            return Err(PqDictionaryIndexOutOfRange(i, dictionary_size, pqfault.in_chunk(0 - 1, c.path, w.written)))
+    let slots = check_levels(w, c, list.len(indices), definitions, repetitions)!
+    var s = scratch
+    s.seek(0)
+    put_levels(c, definitions, repetitions, var s)!
+    var width = pqlevel.bit_width(dictionary_size - 1)
+    if width < 1
+        width = 1
+    pqencode.rle_write_indices(indices, width, var s)!
+    data_page(w, c, slots, PqRleDictionary, s, var dst)
 
 // Close a column chunk, recording its offsets and statistics.
 pub fn close_chunk(w: PqWriter, c: PqColumn, stats: PqStats,
                    has_stats: Bool) -> Result<PqWriter, PqFault>
-    todo("parquet-nv.pqwrite.close_chunk")
+    started(w)!
+    var cur = opened(w, c)
+    let normal = fit_stats(c, stats, has_stats)
+    cur = PqColumnChunk { path: cur.path, physical: cur.physical, codec: cur.codec, num_values: cur.num_values,
+                          total_uncompressed_size: cur.total_uncompressed_size,
+                          total_compressed_size: cur.total_compressed_size,
+                          data_page_offset: if cur.data_page_offset < 0 then w.written else cur.data_page_offset,
+                          dictionary_page_offset: cur.dictionary_page_offset, offset_index_offset: 0 - 1,
+                          offset_index_length: 0, column_index_offset: 0 - 1, column_index_length: 0,
+                          encodings: cur.encodings, stats: normal, has_stats: has_stats and normal.has_null_count }
+    var chunks = list.clone(w.open_chunks)
+    list.push(chunks, cur)
+    Ok(PqWriter { schema: w.schema, codec: w.codec, config: w.config, written: w.written,
+                  row_groups: w.row_groups, open_chunks: chunks, open_rows: w.open_rows,
+                  key_value_metadata: w.key_value_metadata, created_by: w.created_by,
+                  started: w.started, current: blank_chunk(), current_open: false })
 
 // Close a row group.
 //
@@ -197,14 +358,55 @@ pub fn close_chunk(w: PqWriter, c: PqColumn, stats: PqStats,
 // leaf order — which is the invariant a reader depends on and the one a
 // writer breaks by forgetting a column that was all null.
 pub fn close_row_group(w: PqWriter, rows: Int) -> Result<PqWriter, PqFault>
-    todo("parquet-nv.pqwrite.close_row_group")
+    started(w)!
+    let want = list.len(w.schema.columns)
+    let got = list.len(w.open_chunks)
+    if got != want
+        return Err(PqSchemaColumnMismatch(want, got, pqfault.no_where()))
+    var total = 0
+    for i in 0..want
+        let c = w.open_chunks[i]
+        let col = w.schema.columns[i]
+        if c.path != col.path
+            return Err(PqNoSuchColumn(c.path, pqfault.in_chunk(list.len(w.row_groups), c.path, 0 - 1)))
+        if col.max_repetition_level == 0 and c.num_values != rows
+            return Err(PqValueCountWrong(rows, c.num_values, pqfault.in_chunk(list.len(w.row_groups), c.path, 0 - 1)))
+        total = total + c.total_uncompressed_size
+    let first = pqmeta.row_group_start(PqRowGroup { columns: w.open_chunks, num_rows: rows, total_byte_size: total,
+                                                      file_offset: 0 - 1, ordinal: 0 - 1 })
+    var groups = list.clone(w.row_groups)
+    list.push(groups, PqRowGroup { columns: w.open_chunks, num_rows: rows, total_byte_size: total,
+                                   file_offset: first, ordinal: list.len(w.row_groups) })
+    Ok(PqWriter { schema: w.schema, codec: w.codec, config: w.config, written: w.written,
+                  row_groups: groups, open_chunks: [], open_rows: 0,
+                  key_value_metadata: w.key_value_metadata, created_by: w.created_by,
+                  started: w.started, current: blank_chunk(), current_open: false })
 
 // The footer, its length and the closing `PAR1`.
 //
 // One call, because a file whose footer is missing is a file no reader
 // opens and a caller that could forget it would.
 pub fn finish(w: PqWriter, var dst: Cursor) -> Result<(PqWriter, Int), PqFault>
-    todo("parquet-nv.pqwrite.finish")
+    started(w)!
+    if list.len(w.open_chunks) > 0
+        return Err(PqSchemaColumnMismatch(0, list.len(w.open_chunks), pqfault.no_where()))
+    var rows = 0
+    for g in w.row_groups
+        rows = rows + g.num_rows
+    let meta = PqFileMeta { version: 1, schema: w.schema, num_rows: rows, row_groups: w.row_groups,
+                            key_value_metadata: w.key_value_metadata, created_by: w.created_by }
+    var tmp = bytes.cursor_le(bytes.zeros(pqmeta.footer_size_bound(meta)))
+    let n = pqmeta.write_footer(meta, var tmp)!
+    tmp.seek(0)
+    let body = tmp.bytes(n)
+    let total = n + 8
+    let have = dst.remaining()
+    if total > have
+        return Err(PqWriteBufferTooSmall(total, have, pqfault.no_where()))
+    dst.put_bytes(body)
+    dst.put_u32(n)
+    dst.put_bytes(pqmeta.magic())
+    Ok((rebuilt(w, w.written + total, w.current, w.current_open, true), total))
 
 // ── Statistics a writer computes ────────────────────────────────────
 
@@ -214,7 +416,18 @@ pub fn finish(w: PqWriter, var dst: Cursor) -> Result<(PqWriter, Int), PqFault>
 // writing the deprecated signed pair as well is how a reader ends up
 // with two bounds it may compare two different ways.
 pub fn int_stats(values: [Int], null_count: Int) -> PqStats
-    todo("parquet-nv.pqwrite.int_stats")
+    var st = pqmeta.no_stats()
+    st = with_nulls_of(st, null_count)
+    if list.len(values) == 0
+        return st
+    var lo = values[0]
+    var hi = values[0]
+    for v in values
+        if v < lo
+            lo = v
+        if v > hi
+            hi = v
+    pqmeta.with_bounds(st, le8(lo), le8(hi))
 
 // Statistics over floating-point values.
 //
@@ -223,7 +436,20 @@ pub fn int_stats(values: [Int], null_count: Int) -> PqStats
 // that trusted bounds computed with a NaN in them skips row groups that
 // match.
 pub fn float_stats(values: [Float], null_count: Int) -> PqStats
-    todo("parquet-nv.pqwrite.float_stats")
+    var st = pqmeta.no_stats()
+    st = with_nulls_of(st, null_count)
+    if list.len(values) == 0
+        return st
+    var lo = values[0]
+    var hi = values[0]
+    for v in values
+        if v != v
+            return st
+        if v < lo
+            lo = v
+        if v > hi
+            hi = v
+    pqmeta.with_bounds(st, le8(float.to_bits(lo)), le8(float.to_bits(hi)))
 
 // Statistics over byte arrays, with the bounds TRUNCATED to `max_len`.
 //
@@ -235,7 +461,33 @@ pub fn float_stats(values: [Float], null_count: Int) -> PqStats
 // `is_min_value_exact` says which.  A writer that truncated without
 // rounding produces bounds that EXCLUDE rows in its own file.
 pub fn bytes_stats(values: [Bytes], null_count: Int, max_len: Int) -> PqStats
-    todo("parquet-nv.pqwrite.bytes_stats")
+    var st = pqmeta.no_stats()
+    st = with_nulls_of(st, null_count)
+    if list.len(values) == 0
+        return st
+    var lo = bytes.clone(values[0])
+    var hi = bytes.clone(values[0])
+    for v in values
+        if compare_bytes(v, lo) < 0
+            lo = bytes.clone(v)
+        if compare_bytes(v, hi) > 0
+            hi = bytes.clone(v)
+    var low = bytes.clone(lo)
+    var high = bytes.clone(hi)
+    var exact_lo = true
+    var exact_hi = true
+    if bytes.len(low) > max_len
+        low = bytes.slice(low, 0, max_len)
+        exact_lo = false
+    if bytes.len(high) > max_len
+        match bump(bytes.slice(high, 0, max_len))
+            Some(b) =>
+                high = bytes.clone(b)
+                exact_hi = false
+            // A maximum of all 0xFF bytes has no truncated upper bound; the
+            // chunk then claims a minimum and no maximum.
+            None => return pqmeta.with_bounds_partial(st, low, exact_lo)
+    pqmeta.with_bounds_exact(st, low, high, exact_lo, exact_hi)
 
 // Whether dictionary encoding would pay for a column's values.
 //
@@ -245,12 +497,217 @@ pub fn bytes_stats(values: [Bytes], null_count: Int, max_len: Int) -> PqStats
 // dictionary itself — see this module's header — and this is how it
 // decides whether to.
 pub fn dictionary_hint(distinct: Int, total: Int, average_value_bytes: Int) -> Bool
-    todo("parquet-nv.pqwrite.dictionary_hint")
+    if total <= 0 or distinct <= 0
+        return false
+    let width = average_value_bytes + 4
+    let plain = total * width
+    let index_bits = pqlevel.bit_width(distinct - 1) + 1
+    let dict = distinct * width + total * index_bits / 8
+    dict < plain
 
 // A scratch buffer's two lengths, reset.
 pub fn page_buf() -> PqPageBuf
-    todo("parquet-nv.pqwrite.page_buf")
+    PqPageBuf { raw_len: 0, packed_len: 0 }
 
 // The span within a scratch cursor that a built page occupies.
 pub fn built_span(buf: PqPageBuf) -> arrowbuf.ArrowBuffer
-    todo("parquet-nv.pqwrite.built_span")
+    arrowbuf.buffer(0, buf.packed_len)
+
+
+// The longest bound a chunk's statistics carry from this writer's
+// own byte-array statistics.
+fn stats_cap() -> Int
+    256
+
+fn blank_chunk() -> PqColumnChunk
+    PqColumnChunk { path: "", physical: PqInt32, codec: PqUncompressed, num_values: 0,
+                    total_uncompressed_size: 0, total_compressed_size: 0, data_page_offset: 0 - 1,
+                    dictionary_page_offset: 0 - 1, offset_index_offset: 0 - 1, offset_index_length: 0,
+                    column_index_offset: 0 - 1, column_index_length: 0, encodings: [],
+                    stats: pqmeta.no_stats(), has_stats: false }
+
+fn started(w: PqWriter) -> Result<Unit, PqFault>
+    if not w.started
+        return Err(PqBadMagic(true, pqfault.in_footer(0)))
+    Ok()
+
+fn rebuilt(w: PqWriter, written: Int, current: PqColumnChunk, open: Bool, is_started: Bool) -> PqWriter
+    PqWriter { schema: w.schema, codec: w.codec, config: w.config, written: written,
+               row_groups: w.row_groups, open_chunks: w.open_chunks, open_rows: w.open_rows,
+               key_value_metadata: w.key_value_metadata, created_by: w.created_by,
+               started: is_started, current: current, current_open: open }
+
+// The chunk being built, begun for this column when none is open.
+fn opened(w: PqWriter, c: PqColumn) -> PqColumnChunk
+    if w.current_open
+        return w.current
+    PqColumnChunk { path: c.path, physical: c.physical, codec: w.codec, num_values: 0,
+                    total_uncompressed_size: 0, total_compressed_size: 0, data_page_offset: 0 - 1,
+                    dictionary_page_offset: 0 - 1, offset_index_offset: 0 - 1, offset_index_length: 0,
+                    column_index_offset: 0 - 1, column_index_length: 0, encodings: [],
+                    stats: pqmeta.no_stats(), has_stats: false }
+
+fn with_encoding(es: [PqEncoding], e: PqEncoding) -> [PqEncoding]
+    var out = list.clone(es)
+    if not list.contains(out, e)
+        list.push(out, e)
+    out
+
+// The page's slot count after the level lists and the stored values
+// are checked against each other and against the column.
+fn check_levels(w: PqWriter, c: PqColumn, stored: Int, definitions: [Int],
+                repetitions: [Int]) -> Result<Int, PqFault>
+    let here = pqfault.in_chunk(0 - 1, c.path, w.written)
+    let slots = list.len(definitions)
+    if c.max_repetition_level > 0 and list.len(repetitions) != slots
+        return Err(PqValueCountWrong(slots, list.len(repetitions), here))
+    var at_max = 0
+    for d in definitions
+        if d < 0 or d > c.max_definition_level
+            return Err(PqLevelOutOfRange(d, c.max_definition_level, here))
+        if d == c.max_definition_level
+            at_max = at_max + 1
+    if c.max_repetition_level > 0
+        for r in repetitions
+            if r < 0 or r > c.max_repetition_level
+                return Err(PqLevelOutOfRange(r, c.max_repetition_level, here))
+        if slots > 0 and repetitions[0] != 0
+            return Err(PqFirstRepetitionNotZero(repetitions[0], here))
+    if at_max != stored
+        return Err(PqValueCountWrong(at_max, stored, here))
+    Ok(slots)
+
+// The repetition stream and then the definition stream, each only when
+// the column's maximum is above zero.
+fn put_levels(c: PqColumn, definitions: [Int], repetitions: [Int], var s: Cursor) -> Result<Unit, PqFault>
+    pqlevel.write_repetitions(repetitions, c, var s)!
+    pqlevel.write_definitions(definitions, c, var s)!
+    Ok()
+
+// The chunk codec applied to a page body.
+fn pack(w: PqWriter, raw: Bytes) -> Result<Bytes, PqFault>
+    if w.codec == PqUncompressed
+        return Ok(bytes.clone(raw))
+    let room = pqcomp.compress_bound(w.codec, bytes.len(raw))!
+    var out = bytes.cursor_le(bytes.zeros(room))
+    let n = pqcomp.compress_with(w.config, raw, 0, bytes.len(raw), w.codec, var out)!
+    out.seek(0)
+    Ok(out.bytes(n))
+
+// A v1 data page whose body is in `s`: compressed, headed, written and
+// accounted for in the chunk.
+fn data_page(w: PqWriter, c: PqColumn, slots: Int, encoding: PqEncoding, s: Cursor,
+             var dst: Cursor) -> Result<(PqWriter, Int), PqFault>
+    var body = s
+    let raw_len = body.pos()
+    body.seek(0)
+    let raw = body.bytes(raw_len)
+    let packed = pack(w, raw)!
+    var head = bytes.cursor_le(bytes.zeros(pqpage.header_bound(PqDataPageV1, false)))
+    let d = PqDataPage { num_values: slots, num_non_null: 0 - 1, num_rows: 0 - 1, encoding: encoding,
+                         definition_encoding: PqRle, repetition_encoding: PqRle, definition_len: 0,
+                         repetition_len: 0, is_compressed: true, stats: pqmeta.no_stats(),
+                         has_stats: false }
+    let hn = pqpage.write_data_page_v1_header(d, bytes.len(packed), raw_len, var head)!
+    let total = hn + bytes.len(packed)
+    let have = dst.remaining()
+    if total > have
+        return Err(PqWriteBufferTooSmall(total, have, pqfault.in_chunk(0 - 1, c.path, w.written)))
+    head.seek(0)
+    dst.put_bytes(head.bytes(hn))
+    dst.put_bytes(packed)
+    let cur = opened(w, c)
+    var encs = with_encoding(cur.encodings, encoding)
+    if c.max_definition_level > 0 or c.max_repetition_level > 0
+        encs = with_encoding(encs, PqRle)
+    let next = PqColumnChunk { path: cur.path, physical: cur.physical, codec: cur.codec,
+                               num_values: cur.num_values + slots,
+                               total_uncompressed_size: cur.total_uncompressed_size + hn + raw_len,
+                               total_compressed_size: cur.total_compressed_size + total,
+                               data_page_offset: if cur.data_page_offset < 0 then w.written else cur.data_page_offset,
+                               dictionary_page_offset: cur.dictionary_page_offset,
+                               offset_index_offset: 0 - 1, offset_index_length: 0,
+                               column_index_offset: 0 - 1, column_index_length: 0, encodings: encs,
+                               stats: cur.stats, has_stats: false }
+    Ok((rebuilt(w, w.written + total, next, true, true), total))
+
+fn le8(v: Int) -> Bytes
+    var b = bytes.cursor_le(bytes.zeros(8))
+    b.put_u64(v)
+    b.finish()
+
+fn with_nulls_of(s: PqStats, n: Int) -> PqStats
+    PqStats { min_span: s.min_span, max_span: s.max_span, has_min: s.has_min, has_max: s.has_max,
+              min_value_span: s.min_value_span, max_value_span: s.max_value_span,
+              has_min_value: s.has_min_value, has_max_value: s.has_max_value, null_count: n,
+              has_null_count: true, distinct_count: s.distinct_count,
+              has_distinct_count: s.has_distinct_count, is_max_value_exact: s.is_max_value_exact,
+              is_min_value_exact: s.is_min_value_exact, body: s.body }
+
+// Unsigned bytewise order, the shorter first when one is a prefix.
+fn compare_bytes(a: Bytes, b: Bytes) -> Int
+    let n = if bytes.len(a) < bytes.len(b)
+        bytes.len(a)
+    else
+        bytes.len(b)
+    for k in 0..n
+        let x = bytes.byte_at(a, k) ?? 0
+        let y = bytes.byte_at(b, k) ?? 0
+        if x != y
+            return x - y
+    bytes.len(a) - bytes.len(b)
+
+// The smallest byte string above every string with this prefix: the
+// last byte below 0xFF raised by one, and everything after it dropped.
+fn bump(prefix: Bytes) -> ?Bytes
+    var i = bytes.len(prefix) - 1
+    while i >= 0
+        let b = bytes.byte_at(prefix, i) ?? 0
+        if b < 255
+            var out = bytes.slice(prefix, 0, i + 1)
+            out = bytes.set_u8(out, i, b + 1)
+            return Some(out)
+        i = i - 1
+    None
+
+// The statistics a chunk of this column carries: the bounds cut to the
+// column's physical width, and none for a type whose order is not the
+// signed or lexicographic one the bounds were computed in.
+fn fit_stats(c: PqColumn, s: PqStats, has: Bool) -> PqStats
+    if not has
+        return pqmeta.no_stats()
+    let unsigned = match c.logical
+        PqLogInteger(_, signed) => not signed
+        _                       => false
+    var lo = bytes.slice(s.body, s.min_value_span.start, s.min_value_span.start + s.min_value_span.len)
+    var hi = bytes.slice(s.body, s.max_value_span.start, s.max_value_span.start + s.max_value_span.len)
+    let has_bounds = s.has_min_value and s.has_max_value
+    var keep = false
+    match c.physical
+        PqInt32 =>
+            keep = has_bounds and not unsigned
+            lo = bytes.slice(lo, 0, 4)
+            hi = bytes.slice(hi, 0, 4)
+        PqInt64 => keep = has_bounds and not unsigned
+        PqDouble => keep = has_bounds
+        PqFloat =>
+            keep = has_bounds
+            lo = narrow_float(lo)
+            hi = narrow_float(hi)
+        PqByteArray => keep = has_bounds
+        PqFixedLenByteArray => keep = has_bounds
+        _ => keep = false
+    let base = with_nulls_of(pqmeta.no_stats(), s.null_count)
+    if not s.has_null_count
+        return pqmeta.no_stats()
+    if not keep
+        return base
+    pqmeta.with_bounds_exact(base, lo, hi, s.is_min_value_exact, s.is_max_value_exact)
+
+fn narrow_float(eight: Bytes) -> Bytes
+    var b = bytes.cursor_le(bytes.zeros(4))
+    match pqencode.plain_float_at(eight, arrowbuf.buffer(0, 8), PqDouble, 0)
+        Ok(v) =>
+            let _ = pqencode.plain_write_floats([v], PqFloat, var b)
+        Err(_) => 0
+    b.finish()

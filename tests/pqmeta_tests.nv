@@ -50,7 +50,7 @@ fn unsigned_too() -> PqStats
 fn column_of(name: Str, max_definition: Int, physical: PqPhysical) -> PqColumn
     PqColumn { path: name, segments: [name], physical: physical, type_length: 0,
                logical: PqLogNone, max_definition_level: max_definition,
-               max_repetition_level: 0 }
+               max_repetition_level: 0, repeated_at: [] }
 
 // A schema element with no annotation.
 fn element(name: Str, repetition: PqRepetition, physical: PqPhysical,

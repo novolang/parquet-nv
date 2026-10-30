@@ -56,7 +56,7 @@ fn three_level_list() -> PqSchemaElement
 fn flat_column(name: Str, physical: PqPhysical, max_definition: Int) -> PqColumn
     PqColumn { path: name, segments: [name], physical: physical, type_length: 0,
                logical: PqLogNone, max_definition_level: max_definition,
-               max_repetition_level: 0 }
+               max_repetition_level: 0, repeated_at: [] }
 
 // A required INT64 column `qty`, alone in its schema.
 fn qty() -> PqColumn
@@ -110,11 +110,20 @@ fn qty_footer(metadata: [PqKeyValue]) -> PqFileMeta
 fn arrow_entry() -> PqKeyValue
     PqKeyValue { key: "ARROW:schema", value: "/////w==", has_value: true }
 
+// A chunk with nothing in it, as the writer starts each one.
+fn blank_chunk() -> PqColumnChunk
+    PqColumnChunk { path: "", physical: PqInt32, codec: PqUncompressed, num_values: 0,
+                    total_uncompressed_size: 0, total_compressed_size: 0, data_page_offset: 0 - 1,
+                    dictionary_page_offset: 0 - 1, offset_index_offset: 0 - 1,
+                    offset_index_length: 0, column_index_offset: 0 - 1, column_index_length: 0,
+                    encodings: [], stats: nothing_claimed(), has_stats: false }
+
 // A writer past its opening magic, with a row group open.
 fn qty_writer() -> PqWriter
     PqWriter { schema: qty_schema(), codec: PqUncompressed, config: a_config(), written: 4,
                row_groups: [], open_chunks: [], open_rows: 0, key_value_metadata: [],
-               created_by: "", started: true }
+               created_by: "", started: true, current: blank_chunk(),
+               current_open: false }
 
 // Three INT64 values with no nulls, over a 24-byte body.
 fn three_ints() -> arrowcol.ArrowArray
@@ -251,7 +260,7 @@ fn test_repetition_levels_become_an_offsets_buffer() [io]
                        max_repetition: 1, count: 5 }
     let c = PqColumn { path: "a.b.c", segments: ["a", "b", "c"], physical: PqInt32,
                        type_length: 0, logical: PqLogNone, max_definition_level: 3,
-                       max_repetition_level: 1 }
+                       max_repetition_level: 1, repeated_at: [2] }
     var dst = room(256)
 
     match pqarrow.levels_to_offsets(page, l, c, var dst)

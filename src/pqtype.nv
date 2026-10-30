@@ -160,6 +160,11 @@ pub struct PqColumn
     logical: PqLogical
     max_definition_level: Int
     max_repetition_level: Int
+    // For each repeated ancestor, outermost first, the definition level at
+    // which an element of it exists: the number of optional and repeated
+    // nodes down to and including it.  The entry one below it is the level
+    // of a present but empty list, and `levels_to_offsets` reads both.
+    repeated_at: [Int]
 
 // The whole schema.
 pub struct PqSchema
@@ -641,7 +646,21 @@ fn walk(e: PqSchemaElement, above: [PqSchemaElement], var out: [PqColumn])
                                   physical: e.physical, type_length: e.type_length,
                                   logical: logical_of(e),
                                   max_definition_level: max_definition_level(path),
-                                  max_repetition_level: max_repetition_level(path) })
+                                  max_repetition_level: max_repetition_level(path),
+                                  repeated_at: repeated_levels(path) })
     else
         for child in e.children
             walk(child, path, var out)
+
+// The definition level at which each repeated node's elements exist.
+fn repeated_levels(path: [PqSchemaElement]) -> [Int]
+    var out: [Int] = []
+    var depth = 0
+    for e in path
+        match e.repetition
+            PqRequired => depth = depth
+            PqOptional => depth = depth + 1
+            PqRepeated =>
+                depth = depth + 1
+                list.push(out, depth)
+    out

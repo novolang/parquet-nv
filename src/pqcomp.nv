@@ -229,7 +229,12 @@ pub fn compress_bound(codec: PqCodec, n: Int) -> Result<Int, PqFault>
 // Compress a page payload into a cursor the caller sized.
 pub fn compress_into(src: Bytes, at: Int, len: Int, codec: PqCodec,
                      var dst: Cursor) -> Result<Int, PqFault>
-    let cfg = default_config()
+    compress_with(default_config(), src, at, len, codec, var dst)
+
+// `compress_into` under a caller's configuration: the zstd level and the
+// gzip container are the configured ones.
+pub fn compress_with(cfg: PqCodecConfig, src: Bytes, at: Int, len: Int, codec: PqCodec,
+                     var dst: Cursor) -> Result<Int, PqFault>
     if at < 0 or len < 0 or at + len > bytes.len(src)
         return Err(PqRangeShort(at + len, bytes.len(src), pqfault.no_where()))
     let input = bytes.slice(src, at, at + len)

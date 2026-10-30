@@ -62,7 +62,7 @@ fn v2_header() -> PqPageHeader
 // An INT64 column with no nesting.
 fn qty() -> PqColumn
     PqColumn { path: "qty", segments: ["qty"], physical: PqInt64, type_length: 0,
-               logical: PqLogNone, max_definition_level: 0, max_repetition_level: 0 }
+               logical: PqLogNone, max_definition_level: 0, max_repetition_level: 0, repeated_at: [] }
 
 // Four bytes of something else, then an 18-byte v1 header:
 // type 0, uncompressed 100, compressed 60, and a data page header of

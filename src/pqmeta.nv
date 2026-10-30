@@ -276,6 +276,8 @@ pub fn no_stats() -> PqStats
 // `created_by` is carried for.
 pub fn stats_are_trustworthy(s: PqStats, physical: PqPhysical, created_by: Str) -> Bool
     let wide = is_binary(physical)
+    if not (s.has_min or s.has_max or s.has_min_value or s.has_max_value)
+        return false
     if wide and not (s.has_min_value or s.has_max_value) and (s.has_min or s.has_max)
         return false
     if wide and old_binary_writer(created_by)
@@ -1192,16 +1194,31 @@ fn with_nulls(s: PqStats, n: Int) -> PqStats
               has_distinct_count: s.has_distinct_count, is_max_value_exact: s.is_max_value_exact,
               is_min_value_exact: s.is_min_value_exact, body: s.body }
 
-// Statistics with unsigned-ordering bounds over a body that holds
-// `low` then `high`.
+// Statistics with unsigned-ordering bounds, the bounds exact.
 pub fn with_bounds(s: PqStats, low: Bytes, high: Bytes) -> PqStats
+    with_bounds_exact(s, low, high, true, true)
+
+// Statistics with both unsigned-ordering bounds, each marked exact or
+// truncated.
+pub fn with_bounds_exact(s: PqStats, low: Bytes, high: Bytes, exact_low: Bool,
+                         exact_high: Bool) -> PqStats
     PqStats { min_span: s.min_span, max_span: s.max_span, has_min: s.has_min, has_max: s.has_max,
               min_value_span: arrowbuf.buffer(0, bytes.len(low)),
               max_value_span: arrowbuf.buffer(bytes.len(low), bytes.len(high)),
               has_min_value: true, has_max_value: true, null_count: s.null_count,
               has_null_count: s.has_null_count, distinct_count: s.distinct_count,
-              has_distinct_count: s.has_distinct_count, is_max_value_exact: true,
-              is_min_value_exact: true, body: bytes.concat([low, high]) }
+              has_distinct_count: s.has_distinct_count, is_max_value_exact: exact_high,
+              is_min_value_exact: exact_low, body: bytes.concat([low, high]) }
+
+// Statistics with only a minimum, for a chunk whose maximum has no
+// representable upper bound.
+pub fn with_bounds_partial(s: PqStats, low: Bytes, exact_low: Bool) -> PqStats
+    PqStats { min_span: s.min_span, max_span: s.max_span, has_min: s.has_min, has_max: s.has_max,
+              min_value_span: arrowbuf.buffer(0, bytes.len(low)), max_value_span: arrowbuf.no_buffer(),
+              has_min_value: true, has_max_value: false, null_count: s.null_count,
+              has_null_count: s.has_null_count, distinct_count: s.distinct_count,
+              has_distinct_count: s.has_distinct_count, is_max_value_exact: false,
+              is_min_value_exact: exact_low, body: bytes.clone(low) }
 
 fn has_stats_of(c: PqColumnChunk) -> Bool
     c.has_stats

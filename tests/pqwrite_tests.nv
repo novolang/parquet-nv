@@ -30,7 +30,7 @@ use pqtype
 fn flat_column(name: Str, physical: PqPhysical, max_definition: Int) -> PqColumn
     PqColumn { path: name, segments: [name], physical: physical, type_length: 0,
                logical: PqLogNone, max_definition_level: max_definition,
-               max_repetition_level: 0 }
+               max_repetition_level: 0, repeated_at: [] }
 
 // The four leaves, in schema order.
 fn qty() -> PqColumn
@@ -71,18 +71,28 @@ fn with_int96() -> PqSchema
 fn a_config() -> PqCodecConfig
     PqCodecConfig { gzip_format: GzipWrapped, zstd_window_limit: 1048576, zstd_level: 3 }
 
+// A chunk with nothing in it, as the writer starts each one.
+fn blank_chunk() -> PqColumnChunk
+    PqColumnChunk { path: "", physical: PqInt32, codec: PqUncompressed, num_values: 0,
+                    total_uncompressed_size: 0, total_compressed_size: 0, data_page_offset: 0 - 1,
+                    dictionary_page_offset: 0 - 1, offset_index_offset: 0 - 1,
+                    offset_index_length: 0, column_index_offset: 0 - 1, column_index_length: 0,
+                    encodings: [], stats: nothing_claimed(), has_stats: false }
+
 // A writer with `written` bytes behind it, the opening magic written,
 // and a row group open with `chunks` already closed.
 fn writer_at(written: Int, chunks: [PqColumnChunk]) -> PqWriter
     PqWriter { schema: four_leaves(), codec: PqUncompressed, config: a_config(),
                written: written, row_groups: [], open_chunks: chunks[:], open_rows: 0,
-               key_value_metadata: [], created_by: "", started: true }
+               key_value_metadata: [], created_by: "", started: true, current: blank_chunk(),
+               current_open: false }
 
 // A writer that has written nothing.
 fn unstarted() -> PqWriter
     PqWriter { schema: four_leaves(), codec: PqUncompressed, config: a_config(), written: 0,
                row_groups: [], open_chunks: [], open_rows: 0, key_value_metadata: [],
-               created_by: "", started: false }
+               created_by: "", started: false, current: blank_chunk(),
+               current_open: false }
 
 // Statistics with nothing claimed.
 fn nothing_claimed() -> PqStats

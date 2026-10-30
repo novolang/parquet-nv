@@ -30,12 +30,13 @@ use pqtype
 // red names the call it is about.
 fn abc() -> PqColumn
     PqColumn { path: "a.b.c", segments: ["a", "b", "c"], physical: PqInt32, type_length: 0,
-               logical: PqLogNone, max_definition_level: 3, max_repetition_level: 1 }
+               logical: PqLogNone, max_definition_level: 3, max_repetition_level: 1,
+               repeated_at: [2] }
 
 // A flat required column, which has neither stream.
 fn flat() -> PqColumn
     PqColumn { path: "flat", segments: ["flat"], physical: PqInt64, type_length: 0,
-               logical: PqLogNone, max_definition_level: 0, max_repetition_level: 0 }
+               logical: PqLogNone, max_definition_level: 0, max_repetition_level: 0, repeated_at: [] }
 
 // The bytes a hex string spells.
 fn hex(text: Str) -> Bytes

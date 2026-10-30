@@ -1,8 +1,6 @@
 // pqread.nv — the reader: a state machine that ASKS for byte ranges and
 // a host that answers them.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // **THE LOAD-BEARING INTERFACE OF THIS PACKAGE IS `PqRequest`.**
 //
 // A Parquet file is not a stream.  Its index is at the END, its columns
@@ -50,8 +48,11 @@
 // because silently decoding them would produce values rather than an
 // error.
 
+use std.bytes
+use std.list
 use arrowbuf
 use pqcomp
+use pqencode
 use pqlevel
 use pqmeta
 use pqpage
@@ -130,6 +131,16 @@ pub struct PqReader
     config: PqCodecConfig
     // The footer, once read.
     has_footer: Bool
+    // Where the conversation is: 0 wants the tail, 1 the footer, 2 the
+    // chunks and pages in `queue`.
+    phase: Int
+    // The footer, once it has been supplied.
+    meta: PqFileMeta
+    // The requests still to be answered, with the row group and column
+    // path each one is for.
+    queue: [PqRequest]
+    queue_rg: [Int]
+    queue_path: [Str]
 
 // A reader for a file of `file_len` bytes.
 //
@@ -143,18 +154,26 @@ pub struct PqReader
 //         Err(_) => println("refused")
 // ```
 pub fn reader(file_len: Int) -> PqReader
-    todo("parquet-nv.pqread.reader")
+    PqReader { file_len: file_len, projection: [], row_groups: [], use_page_index: false,
+               page_limit: 268435456, decompressors: [], config: pqcomp.default_config(),
+               has_footer: false, phase: 0, meta: empty_meta(), queue: [], queue_rg: [], queue_path: [] }
 
 // A reader restricted to these columns.
 //
 // A path that names a GROUP expands to every leaf under it, so
 // `["orders"]` is the whole of a nested column.
 pub fn with_projection(r: PqReader, paths: [Str]) -> PqReader
-    todo("parquet-nv.pqread.with_projection")
+    PqReader { file_len: r.file_len, projection: list.clone(paths), row_groups: r.row_groups,
+               use_page_index: r.use_page_index, page_limit: r.page_limit, decompressors: r.decompressors,
+               config: r.config, has_footer: r.has_footer, phase: r.phase, meta: r.meta, queue: r.queue,
+               queue_rg: r.queue_rg, queue_path: r.queue_path }
 
 // A reader restricted to these row groups.
 pub fn with_row_groups(r: PqReader, indexes: [Int]) -> PqReader
-    todo("parquet-nv.pqread.with_row_groups")
+    PqReader { file_len: r.file_len, projection: r.projection, row_groups: list.clone(indexes),
+               use_page_index: r.use_page_index, page_limit: r.page_limit, decompressors: r.decompressors,
+               config: r.config, has_footer: r.has_footer, phase: r.phase, meta: r.meta, queue: r.queue,
+               queue_rg: r.queue_rg, queue_path: r.queue_path }
 
 // A reader that will also read the page index when there is one.
 //
@@ -164,23 +183,37 @@ pub fn with_row_groups(r: PqReader, indexes: [Int]) -> PqReader
 // for a scan.  A caller knows which it is doing and this package does
 // not.
 pub fn with_page_index(r: PqReader) -> PqReader
-    todo("parquet-nv.pqread.with_page_index")
+    PqReader { file_len: r.file_len, projection: r.projection, row_groups: r.row_groups,
+               use_page_index: true, page_limit: r.page_limit, decompressors: r.decompressors,
+               config: r.config, has_footer: r.has_footer, phase: r.phase, meta: r.meta, queue: r.queue,
+               queue_rg: r.queue_rg, queue_path: r.queue_path }
 
 // A reader that will not decompress a page past `cap` bytes.
 pub fn with_page_limit(r: PqReader, cap: Int) -> PqReader
-    todo("parquet-nv.pqread.with_page_limit")
+    PqReader { file_len: r.file_len, projection: r.projection, row_groups: r.row_groups,
+               use_page_index: r.use_page_index, page_limit: cap, decompressors: r.decompressors,
+               config: r.config, has_footer: r.has_footer, phase: r.phase, meta: r.meta, queue: r.queue,
+               queue_rg: r.queue_rg, queue_path: r.queue_path }
 
 // A reader with caller-supplied decompressors.
 pub fn with_decompressors(r: PqReader, d: [PqDecompressor]) -> PqReader
-    todo("parquet-nv.pqread.with_decompressors")
+    PqReader { file_len: r.file_len, projection: r.projection, row_groups: r.row_groups,
+               use_page_index: r.use_page_index, page_limit: r.page_limit, decompressors: list.clone(d),
+               config: r.config, has_footer: r.has_footer, phase: r.phase, meta: r.meta, queue: r.queue,
+               queue_rg: r.queue_rg, queue_path: r.queue_path }
 
 // A reader with a codec configuration.
 pub fn with_config(r: PqReader, cfg: PqCodecConfig) -> PqReader
-    todo("parquet-nv.pqread.with_config")
+    PqReader { file_len: r.file_len, projection: r.projection, row_groups: r.row_groups,
+               use_page_index: r.use_page_index, page_limit: r.page_limit, decompressors: r.decompressors,
+               config: cfg, has_footer: r.has_footer, phase: r.phase, meta: r.meta, queue: r.queue,
+               queue_rg: r.queue_rg, queue_path: r.queue_path }
 
 // What the reader wants next.
 pub fn step(r: PqReader) -> Result<PqStep, PqFault>
-    todo("parquet-nv.pqread.step")
+    if r.phase == 0 and r.file_len < 12
+        return Err(pqfault.too_short(r.file_len))
+    Ok(PqStep { reader: r, request: next_request(r), events: [] })
 
 // Answer the reader's last request.
 //
@@ -189,7 +222,26 @@ pub fn step(r: PqReader) -> Result<PqStep, PqFault>
 // protocol error in the host rather than a corrupt file, because
 // decoding the wrong bytes would produce values.
 pub fn supply(r: PqReader, at: Int, body: Bytes) -> Result<PqStep, PqFault>
-    todo("parquet-nv.pqread.supply")
+    if r.phase == 0
+        let want = r.file_len - pqmeta.tail_bytes()
+        if at != want
+            return Err(PqRangeMismatch(want, at, pqfault.in_footer(at)))
+        let (fat, flen) = pqmeta.footer_position(body, r.file_len)!
+        let next = advanced(r, 1, r.meta, [PqWantRange(fat, flen, PqForFooter)], [0 - 1], [""])
+        return Ok(PqStep { reader: next, request: next_request(next), events: [] })
+    let head = r.queue[0]
+    match head
+        PqWantRange(want_at, want_len, why) =>
+            if at != want_at
+                return Err(PqRangeMismatch(want_at, at, pqfault.in_footer(at)))
+            if bytes.len(body) < want_len
+                return Err(PqRangeShort(want_len, bytes.len(body), pqfault.in_footer(at)))
+            match why
+                PqForFooter => supply_footer(r, body, want_len)
+                PqForPageIndex => supply_index(r, body, want_len)
+                PqForColumnChunk(rg, path) => supplied_chunk(r, rg, path, at, want_len)
+                PqForPage(rg, path, page) => supplied_page(r, rg, path, page, at, want_len)
+        _ => Err(PqRangeMismatch(0 - 1, at, pqfault.in_footer(at)))
 
 // Answer several requests at once.
 //
@@ -198,11 +250,22 @@ pub fn supply(r: PqReader, at: Int, body: Bytes) -> Result<PqStep, PqFault>
 // back here in one call.
 pub fn supply_many(r: PqReader, ranges: [arrowbuf.ArrowBuffer],
                    bodies: [Bytes]) -> Result<PqStep, PqFault>
-    todo("parquet-nv.pqread.supply_many")
+    if list.len(ranges) != list.len(bodies)
+        return Err(PqRangeShort(list.len(ranges), list.len(bodies), pqfault.no_where()))
+    var cur = r
+    var events: [PqEvent] = []
+    for i in 0..list.len(ranges)
+        let s = supply(cur, ranges[i].start, bodies[i])!
+        cur = s.reader
+        for e in s.events
+            list.push(events, e)
+    Ok(PqStep { reader: cur, request: next_request(cur), events: events })
 
 // The footer, once the reader has it.
 pub fn footer_of(r: PqReader) -> Result<PqFileMeta, PqFault>
-    todo("parquet-nv.pqread.footer_of")
+    if not r.has_footer
+        return Err(PqRangeShort(pqmeta.tail_bytes(), 0, pqfault.no_where()))
+    Ok(r.meta)
 
 // ── Reading a chunk that is already in hand ─────────────────────────
 
@@ -213,7 +276,21 @@ pub fn footer_of(r: PqReader) -> Result<PqFileMeta, PqFault>
 // encodings, verify CRCs — or that is about to decompress into its own
 // buffer and does not want this package to choose where.
 pub fn pages_of(body: Bytes, body_at: Int, c: PqColumnChunk) -> Result<[PqPageHeader], PqFault>
-    todo("parquet-nv.pqread.pages_of")
+    var out: [PqPageHeader] = []
+    var pos = pqmeta.chunk_start(c) - body_at
+    let stop = pos + c.total_compressed_size
+    if pos < 0
+        return Err(PqRangeShort(pos, bytes.len(body), pqfault.in_chunk(0 - 1, c.path, body_at)))
+    while pos < stop
+        let h = pqpage.read_header(body, pos)!
+        let end = h.payload_at + h.compressed_size
+        if end > bytes.len(body)
+            return Err(PqRangeShort(end, bytes.len(body), pqfault.in_chunk(0 - 1, c.path, body_at + pos)))
+        list.push(out, PqPageHeader { kind: h.kind, compressed_size: h.compressed_size,
+                                      uncompressed_size: h.uncompressed_size, crc: h.crc, has_crc: h.has_crc,
+                                      payload_at: h.payload_at + body_at, header_len: h.header_len })
+        pos = end
+    Ok(out)
 
 // A chunk's dictionary page, decompressed into a cursor the caller
 // sized.
@@ -224,7 +301,21 @@ pub fn pages_of(body: Bytes, body_at: Int, c: PqColumnChunk) -> Result<[PqPageHe
 pub fn dictionary_of(body: Bytes, body_at: Int, c: PqColumnChunk, col: PqColumn,
                      supplied: [PqDecompressor], cfg: PqCodecConfig,
                      var dst: Cursor) -> Result<[arrowbuf.ArrowBuffer], PqFault>
-    todo("parquet-nv.pqread.dictionary_of")
+    if c.dictionary_page_offset < 0
+        return Err(PqDictionaryMissing(pqfault.in_chunk(0 - 1, c.path, pqmeta.chunk_start(c))))
+    let at = c.dictionary_page_offset - body_at
+    let h = pqpage.read_header(body, at)!
+    match h.kind
+        PqDictionaryPage => 0
+        _ => return Err(PqDictionaryMissing(pqfault.in_chunk(0 - 1, c.path, c.dictionary_page_offset)))
+    let dh = pqpage.read_dictionary_header(body, h)!
+    match pqencode.effective_encoding(dh.encoding, true)
+        PqPlain => 0
+        other => return Err(PqEncodingUnsupported(pqencode.encoding_name(other), pqfault.in_chunk(0 - 1, c.path, c.dictionary_page_offset)))
+    let page = decompressed(body, h, c.codec, supplied, cfg, dst.remaining())!
+    let base = dst.pos()
+    dst.put_bytes(page)
+    Ok(dictionary_spans(page, dh.num_values, col, base)!)
 
 // One data page, decompressed into a cursor the caller sized, with its
 // levels located.
@@ -236,7 +327,13 @@ pub fn dictionary_of(body: Bytes, body_at: Int, c: PqColumnChunk, col: PqColumn,
 pub fn read_page(body: Bytes, body_at: Int, h: PqPageHeader, d: PqDataPage, c: PqColumnChunk,
                  col: PqColumn, supplied: [PqDecompressor], cfg: PqCodecConfig,
                  var dst: Cursor) -> Result<(Int, PqLevels, arrowbuf.ArrowBuffer), PqFault>
-    todo("parquet-nv.pqread.read_page")
+    let local = PqPageHeader { kind: h.kind, compressed_size: h.compressed_size,
+                               uncompressed_size: h.uncompressed_size, crc: h.crc, has_crc: h.has_crc,
+                               payload_at: h.payload_at - body_at, header_len: h.header_len }
+    let (page, levels, values) = open_page(body, local, d, c, col, supplied, cfg, dst.remaining())!
+    let base = dst.pos()
+    dst.put_bytes(page)
+    Ok((bytes.len(page), shifted(levels, base), arrowbuf.buffer(values.start + base, values.len)))
 
 // An upper bound on the scratch buffer a chunk's largest page needs.
 //
@@ -244,7 +341,11 @@ pub fn read_page(body: Bytes, body_at: Int, h: PqPageHeader, d: PqDataPage, c: P
 // across every page of the chunk — which is what keeps a scan over a
 // gigabyte file inside a few megabytes of memory.
 pub fn scratch_bound(headers: [PqPageHeader]) -> Int
-    todo("parquet-nv.pqread.scratch_bound")
+    var n = 0
+    for h in headers
+        if h.uncompressed_size > n
+            n = h.uncompressed_size
+    n
 
 // The byte ranges a projection over a row group needs.
 //
@@ -254,7 +355,12 @@ pub fn scratch_bound(headers: [PqPageHeader]) -> Int
 // to find out what it will be asked for.
 pub fn ranges_for(m: PqFileMeta, row_group: Int,
                   paths: [Str]) -> Result<[arrowbuf.ArrowBuffer], PqFault>
-    todo("parquet-nv.pqread.ranges_for")
+    let g = pqmeta.row_group(m, row_group)!
+    var out: [arrowbuf.ArrowBuffer] = []
+    for col in selected(m.schema, paths)!
+        let c = pqmeta.chunk_of(g, col.path)!
+        list.push(out, pqmeta.chunk_range(c))
+    Ok(out)
 
 // The same ranges, coalesced where the gap between two is under
 // `max_gap`.
@@ -262,14 +368,33 @@ pub fn ranges_for(m: PqFileMeta, row_group: Int,
 // Two column chunks eighty bytes apart are one request over a network
 // and two over a local file, so the threshold is the caller's.
 pub fn coalesce(ranges: [arrowbuf.ArrowBuffer], max_gap: Int) -> [arrowbuf.ArrowBuffer]
-    todo("parquet-nv.pqread.coalesce")
+    var sorted = list.sort_by(list.clone(ranges), range_start)
+    var out: [arrowbuf.ArrowBuffer] = []
+    for r in sorted
+        let n = list.len(out)
+        if n > 0 and r.start - arrowbuf.end_of(out[n - 1]) < max_gap
+            let last = out[n - 1]
+            let end = if arrowbuf.end_of(r) > arrowbuf.end_of(last)
+                arrowbuf.end_of(r)
+            else
+                arrowbuf.end_of(last)
+            out[n - 1] = arrowbuf.buffer(last.start, end - last.start)
+        else
+            list.push(out, r)
+    out
 
 // How many bytes a projection will read, against the file's size.
 //
 // The number that says whether the projection was worth expressing, and
 // the one a caller logs.  Answerable from the footer alone.
 pub fn projected_bytes(m: PqFileMeta, paths: [Str]) -> Result<Int, PqFault>
-    todo("parquet-nv.pqread.projected_bytes")
+    var n = 0
+    let cols = selected(m.schema, paths)!
+    for g in m.row_groups
+        for col in cols
+            let c = pqmeta.chunk_of(g, col.path)!
+            n = n + c.total_compressed_size
+    Ok(n)
 
 // ── Taking a whole file from a host ─────────────────────────────────
 
@@ -321,18 +446,233 @@ pub trait PqSource[e]
 // ```
 pub fn read_row_group<S: PqSource[e]>(src: S, file_len: Int, row_group: Int,
                                       paths: [Str]) -> Result<[PqEvent], PqFault> [e]
-    todo("parquet-nv.pqread.read_row_group")
+    let r = with_row_groups(with_projection(reader(file_len), paths), [row_group])
+    read_all(src, r)
 
 // The footer alone, from a source.
 //
 // Two reads, and the one call a caller makes to find out what is in a
 // file before deciding whether to read any of it.
 pub fn read_footer_from<S: PqSource[e]>(src: S, file_len: Int) -> Result<PqFileMeta, PqFault> [e]
-    todo("parquet-nv.pqread.read_footer_from")
+    if file_len < 12
+        return Err(pqfault.too_short(file_len))
+    let tail = fetch(src, file_len - pqmeta.tail_bytes(), pqmeta.tail_bytes())!
+    let (at, len) = pqmeta.footer_position(tail, file_len)!
+    let body = fetch(src, at, len)!
+    pqmeta.read_footer(body, 0, len)
 
 // Every request the reader makes, answered in order.
 //
 // The fully driven form, for a caller that wants the whole projection
 // and has no opinion about how the reads happen.
 pub fn read_all<S: PqSource[e]>(src: S, r: PqReader) -> Result<[PqEvent], PqFault> [e]
-    todo("parquet-nv.pqread.read_all")
+    var cur = r
+    var events: [PqEvent] = []
+    loop
+        let s = step(cur)!
+        match s.request
+            PqDone => return Ok(events)
+            PqWantTail(n) =>
+                let at = cur.file_len - n
+                let body = fetch(src, at, n)!
+                let next = supply(cur, at, body)!
+                cur = next.reader
+                for e in next.events
+                    list.push(events, e)
+            PqWantRange(at, len, _) =>
+                let body = fetch(src, at, len)!
+                let next = supply(cur, at, body)!
+                cur = next.reader
+                for e in next.events
+                    list.push(events, e)
+            PqWantRanges(ranges, _) =>
+                var bodies: [Bytes] = []
+                for rg in ranges
+                    list.push(bodies, fetch(src, rg.start, rg.len)!)
+                let next = supply_many(cur, ranges, bodies)!
+                cur = next.reader
+                for e in next.events
+                    list.push(events, e)
+
+
+// ── the reader's state machine ──────────────────────────────────────
+
+pub fn empty_meta() -> PqFileMeta
+    PqFileMeta { version: 0, schema: PqSchema { root: pqtype.group("schema", PqRequired, []), columns: [] },
+                 num_rows: 0, row_groups: [], key_value_metadata: [], created_by: "" }
+
+fn advanced(r: PqReader, phase: Int, meta: PqFileMeta, queue: [PqRequest], rgs: [Int],
+            paths: [Str]) -> PqReader
+    PqReader { file_len: r.file_len, projection: r.projection, row_groups: r.row_groups,
+               use_page_index: r.use_page_index, page_limit: r.page_limit,
+               decompressors: r.decompressors, config: r.config, has_footer: phase >= 2 or r.has_footer,
+               phase: phase, meta: meta, queue: queue, queue_rg: rgs, queue_path: paths }
+
+fn next_request(r: PqReader) -> PqRequest
+    if r.phase == 0
+        return PqWantTail(pqmeta.tail_bytes())
+    if list.len(r.queue) == 0
+        return PqDone
+    r.queue[0]
+
+fn rest_of(xs: [PqRequest]) -> [PqRequest]
+    xs[1:list.len(xs)]
+
+fn supply_footer(r: PqReader, body: Bytes, len: Int) -> Result<PqStep, PqFault>
+    let meta = pqmeta.read_footer(body, 0, len)!
+    var chosen = list.clone(r.row_groups)
+    if list.len(chosen) == 0
+        for i in 0..list.len(meta.row_groups)
+            list.push(chosen, i)
+    var events: [PqEvent] = [PqFooterReady(meta)]
+    var queue: [PqRequest] = []
+    var rgs: [Int] = []
+    var paths: [Str] = []
+    let cols = selected(meta.schema, r.projection)!
+    var missing: [Str] = []
+    for gi in chosen
+        let g = pqmeta.row_group(meta, gi)!
+        for col in cols
+            let c = pqmeta.chunk_of(g, col.path)!
+            if not pqcomp.can_read(c.codec, r.decompressors)
+                let name = pqmeta.codec_name(c.codec)
+                if not list.contains(missing, name)
+                    list.push(missing, name)
+                    list.push(events, PqCodecMissing(name))
+            else
+                if r.use_page_index and c.offset_index_offset >= 0
+                    list.push(queue, PqWantRange(c.offset_index_offset, c.offset_index_length, PqForPageIndex))
+                else
+                    let range = pqmeta.chunk_range(c)
+                    list.push(queue, PqWantRange(range.start, range.len, PqForColumnChunk(gi, col.path)))
+                list.push(rgs, gi)
+                list.push(paths, col.path)
+    let next = advanced(r, 2, meta, queue, rgs, paths)
+    Ok(PqStep { reader: next, request: next_request(next), events: events })
+
+// The offset index of one chunk is in hand: its pages become requests.
+fn supply_index(r: PqReader, body: Bytes, len: Int) -> Result<PqStep, PqFault>
+    let rg = r.queue_rg[0]
+    let path = r.queue_path[0]
+    let c = pqmeta.chunk_of(pqmeta.row_group(r.meta, rg)!, path)!
+    let locations = pqmeta.read_offset_index(body, 0, len)!
+    var queue: [PqRequest] = []
+    var rgs: [Int] = []
+    var paths: [Str] = []
+    if c.dictionary_page_offset >= 0 and list.len(locations) > 0
+        list.push(queue, PqWantRange(c.dictionary_page_offset, locations[0].offset - c.dictionary_page_offset,
+                                     PqForPage(rg, path, 0 - 1)))
+        list.push(rgs, rg)
+        list.push(paths, path)
+    for i in 0..list.len(locations)
+        list.push(queue, PqWantRange(locations[i].offset, locations[i].compressed_page_size, PqForPage(rg, path, i)))
+        list.push(rgs, rg)
+        list.push(paths, path)
+    for k in 1..list.len(r.queue)
+        list.push(queue, r.queue[k])
+        list.push(rgs, r.queue_rg[k])
+        list.push(paths, r.queue_path[k])
+    let next = advanced(r, 2, r.meta, queue, rgs, paths)
+    Ok(PqStep { reader: next, request: next_request(next), events: [] })
+
+fn supplied_chunk(r: PqReader, rg: Int, path: Str, at: Int, len: Int) -> Result<PqStep, PqFault>
+    let next = popped(r)
+    Ok(PqStep { reader: next, request: next_request(next), events: [PqChunkReady(rg, path, at, len)] })
+
+fn supplied_page(r: PqReader, rg: Int, path: Str, page: Int, at: Int, len: Int) -> Result<PqStep, PqFault>
+    let next = popped(r)
+    Ok(PqStep { reader: next, request: next_request(next), events: [PqPageReady(rg, path, page, at, len)] })
+
+fn popped(r: PqReader) -> PqReader
+    let n = list.len(r.queue)
+    advanced(r, 2, r.meta, r.queue[1:n], r.queue_rg[1:n], r.queue_path[1:n])
+
+fn range_start(a: arrowbuf.ArrowBuffer) -> Int
+    a.start
+
+// The columns a projection names, or every column for an empty one.
+fn selected(s: PqSchema, paths: [Str]) -> Result<[PqColumn], PqFault>
+    if list.len(paths) == 0
+        return Ok(list.clone(s.columns))
+    pqtype.project(s, paths)
+
+fn fetch<S: PqSource[e]>(src: S, at: Int, len: Int) -> Result<Bytes, PqFault> [e]
+    match src.read_at(at, len)
+        Ok(b)  => Ok(b)
+        Err(_) => Err(PqRangeShort(len, 0, pqfault.in_footer(at)))
+
+// ── opening a page ──────────────────────────────────────────────────
+
+// A page's payload decompressed (v1 and dictionary pages); the header's
+// offsets are relative to `body`.
+pub fn page_payload(body: Bytes, h: PqPageHeader, codec: PqCodec, supplied: [PqDecompressor],
+                    cfg: PqCodecConfig, limit: Int) -> Result<Bytes, PqFault>
+    decompressed(body, h, codec, supplied, cfg, limit)
+
+fn decompressed(body: Bytes, h: PqPageHeader, codec: PqCodec, supplied: [PqDecompressor],
+                cfg: PqCodecConfig, limit: Int) -> Result<Bytes, PqFault>
+    let start = h.payload_at
+    if start < 0 or start + h.compressed_size > bytes.len(body)
+        return Err(PqRangeShort(start + h.compressed_size, bytes.len(body), pqfault.in_footer(start)))
+    if not pqpage.crc_matches(body, h)
+        return Err(PqCodecFailed("CRC32", "the page checksum does not match its payload", pqfault.in_footer(start)))
+    if h.uncompressed_size > limit
+        return Err(PqPageTooLarge(h.uncompressed_size, limit, pqfault.in_footer(start)))
+    var out = bytes.cursor_le(bytes.zeros(h.uncompressed_size))
+    let n = pqcomp.decompress_with(cfg, body, pqpage.payload_span(h), codec, h.uncompressed_size, supplied, var out)!
+    out.seek(0)
+    Ok(out.bytes(n))
+
+// A data page opened into a buffer of its own: its decompressed bytes
+// (levels first), its levels located in them, and its values' span.  The
+// header's offsets are relative to `body`.
+pub fn open_page(body: Bytes, h: PqPageHeader, d: PqDataPage, c: PqColumnChunk, col: PqColumn,
+                 supplied: [PqDecompressor], cfg: PqCodecConfig,
+                 limit: Int) -> Result<(Bytes, PqLevels, arrowbuf.ArrowBuffer), PqFault>
+    match h.kind
+        PqDataPageV2 =>
+            let levels_len = d.repetition_len + d.definition_len
+            if levels_len > h.compressed_size or levels_len < 0
+                return Err(PqValueCountWrong(h.compressed_size, levels_len, pqfault.in_footer(h.payload_at)))
+            let raw_levels = bytes.slice(body, h.payload_at, h.payload_at + levels_len)
+            var values = bytes.slice(body, h.payload_at + levels_len, h.payload_at + h.compressed_size)
+            if pqpage.payload_is_compressed(h, d, c.codec)
+                let inner = PqPageHeader { kind: h.kind, compressed_size: h.compressed_size - levels_len,
+                                           uncompressed_size: h.uncompressed_size - levels_len, crc: h.crc,
+                                           has_crc: false, payload_at: h.payload_at + levels_len,
+                                           header_len: h.header_len }
+                values = decompressed(body, inner, c.codec, supplied, cfg, limit)!
+            let page = bytes.concat([raw_levels, values])
+            let l = pqlevel.levels_of_v2(page, 0, d.definition_len, d.repetition_len, col, d.num_values)!
+            Ok((page, l, arrowbuf.buffer(levels_len, bytes.len(page) - levels_len)))
+        _ =>
+            let page = decompressed(body, h, c.codec, supplied, cfg, limit)!
+            let l = pqlevel.levels_of_v1(page, 0, col, d.num_values)!
+            let at = pqlevel.levels_end(l, 0)
+            Ok((page, l, arrowbuf.buffer(at, bytes.len(page) - at)))
+
+fn shifted(l: PqLevels, by: Int) -> PqLevels
+    PqLevels { definition: arrowbuf.buffer(l.definition.start + by, l.definition.len),
+               repetition: arrowbuf.buffer(l.repetition.start + by, l.repetition.len),
+               has_definition: l.has_definition, has_repetition: l.has_repetition,
+               max_definition: l.max_definition, max_repetition: l.max_repetition, count: l.count }
+
+// The spans of a PLAIN dictionary's entries, `base` added to each start.
+fn dictionary_spans(page: Bytes, n: Int, col: PqColumn, base: Int) -> Result<[arrowbuf.ArrowBuffer], PqFault>
+    let whole = arrowbuf.buffer(0, bytes.len(page))
+    var out: [arrowbuf.ArrowBuffer] = []
+    match col.physical
+        PqByteArray =>
+            for s in pqencode.plain_byte_array_spans(page, whole, n)!
+                list.push(out, arrowbuf.buffer(s.start + base, s.len))
+        PqBoolean => return Err(PqEncodingUnsupported("dictionary of BOOLEAN", pqfault.no_where()))
+        other =>
+            let w = if other == PqFixedLenByteArray
+                col.type_length
+            else
+                pqtype.fixed_width_bytes(other, 0)
+            if w <= 0 or n * w > bytes.len(page)
+                return Err(PqRangeShort(n * w, bytes.len(page), pqfault.no_where()))
+            for i in 0..n
+                list.push(out, arrowbuf.buffer(base + i * w, w))
+    Ok(out)

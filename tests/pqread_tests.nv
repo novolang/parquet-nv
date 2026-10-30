@@ -177,7 +177,7 @@ fn test_snappy_is_unavailable_and_that_is_not_corruption() [io]
 fn test_plain_dictionary_means_two_different_things() [io]
     test.case("on a DATA page it is the deprecated name for RLE_DICTIONARY")
     match pqencode.effective_encoding(PqPlainDictionary, false)
-        PqRle => test.assert(true)
+        PqRleDictionary => test.assert(true)
         _     => test.assert(false)
     test.assert(pqencode.is_dictionary_encoding(PqPlainDictionary, false))
 
@@ -249,7 +249,8 @@ fn test_a_v2_page_can_be_stored_uncompressed_inside_a_compressed_chunk() [io]
 // for, so a test's first red names the call it is about.
 fn a_reader() -> PqReader
     PqReader { file_len: 1048576, projection: [], row_groups: [], use_page_index: false,
-               page_limit: 1048576, decompressors: [], config: a_config(), has_footer: false }
+               page_limit: 1048576, decompressors: [], config: a_config(), has_footer: false, phase: 0,
+               meta: pqread.empty_meta(), queue: [], queue_rg: [], queue_path: [] }
 
 // A codec configuration with a window the test chose.
 fn a_config() -> PqCodecConfig
@@ -320,7 +321,7 @@ fn room(n: Int) -> Cursor
 // A required INT64 column, which has neither level stream.
 fn qty_column() -> PqColumn
     PqColumn { path: "qty", segments: ["qty"], physical: PqInt64, type_length: 0,
-               logical: PqLogNone, max_definition_level: 0, max_repetition_level: 0 }
+               logical: PqLogNone, max_definition_level: 0, max_repetition_level: 0, repeated_at: [] }
 
 // Statistics with nothing claimed.
 fn nothing_claimed() -> PqStats
@@ -440,7 +441,8 @@ fn is_footer(e: PqEvent) -> Int
 fn test_a_driven_reader_reports_the_footer_as_an_event() [io]
     let r = PqReader { file_len: 41, projection: [], row_groups: [], use_page_index: false,
                        page_limit: 1048576, decompressors: [], config: a_config(),
-                       has_footer: false }
+                       has_footer: false, phase: 0, meta: pqread.empty_meta(), queue: [],
+                       queue_rg: [], queue_path: [] }
 
     match pqread.read_all(tiny_file(), r)
         Err(_) => test.assert(false)
