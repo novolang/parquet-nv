@@ -128,15 +128,19 @@ fn test_the_allocating_form_is_bounded_by_the_callers_limit() [io]
         Err(f) => test.assert(pqfault.is_unavailable(f))
 
 @test
-fn test_the_writer_emits_three_codecs_and_not_lz4_raw() [io]
+fn test_the_writer_emits_four_codecs_and_never_the_ambiguous_ones() [io]
     let w = pqcomp.writable_codecs()
-    test.assert_eq(list.len(w), 3)
+    test.assert_eq(list.len(w), 4)
 
     for c in w
-        let is_lz4_raw = match c
-            PqLz4Raw => true
+        test.assert(pqcomp.is_native(c))
+        let ambiguous = match c
+            PqLz4    => true
+            PqSnappy => true
+            PqLzo    => true
+            PqBrotli => true
             _        => false
-        test.assert(is_lz4_raw == false)
+        test.assert(ambiguous == false)
 
 @test
 fn test_a_compressed_bound_is_never_below_the_input() [io]

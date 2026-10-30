@@ -1,8 +1,6 @@
 // pqthrift.nv — the Thrift compact protocol subset Parquet's metadata
 // needs, and nothing else.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // A SUBSET, DECLARED, THE WAY arrow-nv DECLARES ITS FLATBUFFERS SUBSET.
 // Thrift as a system is an IDL, a code generator, four protocols, three
 // transports and an RPC layer.  Parquet uses one protocol — compact —
@@ -34,6 +32,9 @@
 // a payload, because a list header has one element type for all of
 // them.  The two spellings are separate functions here for that reason.
 
+use std.bytes
+use std.float
+use std.list
 use arrowbuf
 use pqfault
 
@@ -98,7 +99,7 @@ pub struct PqThriftList
 //     println("${c.at}")
 // ```
 pub fn cursor(at: Int) -> PqThriftCursor
-    todo("parquet-nv.pqthrift.cursor")
+    PqThriftCursor { at: at, last_field_id: 0, stack: [] }
 
 // The next field header, or the stop byte.
 //
@@ -107,16 +108,34 @@ pub fn cursor(at: Int) -> PqThriftCursor
 // a `Result` whose error means "done" is the shape that makes callers
 // swallow real errors.
 pub fn read_field(src: Bytes, c: PqThriftCursor) -> Result<(PqThriftCursor, PqThriftField), PqFault>
-    todo("parquet-nv.pqthrift.read_field")
+    if c.at >= bytes.len(src)
+        return Err(past_end(c.at, 1))
+    let b = byte_of(src, c.at)
+    if b == 0
+        return Ok((moved(c, c.at + 1, c.last_field_id), PqThriftField { id: c.last_field_id, kind: PqThriftStop, at: c.at + 1, bool_value: false }))
+    let kind = type_of_code(b & 15)!
+    let delta = b >> 4
+    var id = c.last_field_id + delta
+    var after = c.at + 1
+    if delta == 0
+        let (value, next) = raw_varint(src, after)!
+        id = unzig(value)
+        after = next
+    Ok((moved(c, after, id), PqThriftField { id: id, kind: kind, at: after, bool_value: kind == PqThriftBoolTrue }))
 
 // Enter a nested struct: push the current field id and start a new
 // delta chain.
 pub fn enter_struct(c: PqThriftCursor) -> PqThriftCursor
-    todo("parquet-nv.pqthrift.enter_struct")
+    var saved = list.clone(c.stack)
+    list.push(saved, c.last_field_id)
+    PqThriftCursor { at: c.at, last_field_id: 0, stack: saved }
 
 // Leave a nested struct: restore the parent's field id.
 pub fn leave_struct(c: PqThriftCursor) -> Result<PqThriftCursor, PqFault>
-    todo("parquet-nv.pqthrift.leave_struct")
+    let n = list.len(c.stack)
+    if n == 0
+        return Err(PqThriftBadType(12, pqfault.in_footer(c.at)))
+    Ok(PqThriftCursor { at: c.at, last_field_id: c.stack[n - 1], stack: c.stack[0:n - 1] })
 
 // Step over a field of any type without decoding it.
 //
@@ -127,7 +146,7 @@ pub fn leave_struct(c: PqThriftCursor) -> Result<PqThriftCursor, PqFault>
 // newer Parquet becomes unreadable for no reason.
 pub fn skip_field(src: Bytes, c: PqThriftCursor,
                   kind: PqThriftType) -> Result<PqThriftCursor, PqFault>
-    todo("parquet-nv.pqthrift.skip_field")
+    skip_value(src, c, kind, 0)
 
 // A zigzag varint as a signed integer.
 //
@@ -136,26 +155,33 @@ pub fn skip_field(src: Bytes, c: PqThriftCursor,
 // large positive number for every negative value — plausible, and
 // wrong.
 pub fn read_zigzag(src: Bytes, c: PqThriftCursor) -> Result<(PqThriftCursor, Int), PqFault>
-    todo("parquet-nv.pqthrift.read_zigzag")
+    let (value, next) = raw_varint(src, c.at)!
+    Ok((moved(c, next, c.last_field_id), unzig(value)))
 
 // An unsigned varint.
 //
 // Lengths and collection sizes are NOT zigzagged, which is the other
 // half of the same mistake.
 pub fn read_varint(src: Bytes, c: PqThriftCursor) -> Result<(PqThriftCursor, Int), PqFault>
-    todo("parquet-nv.pqthrift.read_varint")
+    let (value, next) = raw_varint(src, c.at)!
+    Ok((moved(c, next, c.last_field_id), value))
 
 // An `i32` field's value.
 pub fn read_i32(src: Bytes, c: PqThriftCursor) -> Result<(PqThriftCursor, Int), PqFault>
-    todo("parquet-nv.pqthrift.read_i32")
+    read_zigzag(src, c)
 
 // An `i64` field's value.
 pub fn read_i64(src: Bytes, c: PqThriftCursor) -> Result<(PqThriftCursor, Int), PqFault>
-    todo("parquet-nv.pqthrift.read_i64")
+    read_zigzag(src, c)
 
 // A `double` field's value.  Little-endian, and NOT varint-encoded.
 pub fn read_double(src: Bytes, c: PqThriftCursor) -> Result<(PqThriftCursor, Float), PqFault>
-    todo("parquet-nv.pqthrift.read_double")
+    if c.at + 8 > bytes.len(src)
+        return Err(past_end(c.at, 8))
+    var bits = 0
+    for k in 0..8
+        bits = bits | (byte_of(src, c.at + k) << (8 * k))
+    Ok((moved(c, c.at + 8, c.last_field_id), float.from_bits(bits)))
 
 // A binary field, as a SPAN into the caller's bytes.
 //
@@ -165,22 +191,29 @@ pub fn read_double(src: Bytes, c: PqThriftCursor) -> Result<(PqThriftCursor, Flo
 // copies out the handful it keeps.
 pub fn read_binary_span(src: Bytes,
                         c: PqThriftCursor) -> Result<(PqThriftCursor, arrowbuf.ArrowBuffer), PqFault>
-    todo("parquet-nv.pqthrift.read_binary_span")
+    let (len, next) = raw_varint(src, c.at)!
+    let left = bytes.len(src) - next
+    if len < 0 or len > left
+        return Err(PqThriftLengthPastEnd(len, left, pqfault.in_footer(next)))
+    Ok((moved(c, next + len, c.last_field_id), arrowbuf.buffer(next, len)))
 
 // A binary field copied out as a `Str`.
 pub fn read_str(src: Bytes, c: PqThriftCursor) -> Result<(PqThriftCursor, Str), PqFault>
-    todo("parquet-nv.pqthrift.read_str")
+    let p = read_binary_span(src, c)!
+    Ok((p.0, bytes.to_str(bytes.slice(src, p.1.start, p.1.start + p.1.len))))
 
 // A boolean field's value.
 //
 // Consumes NOTHING after the header: the value was in the type nibble.
 // See this module's header.
 pub fn read_bool(f: PqThriftField) -> Bool
-    todo("parquet-nv.pqthrift.read_bool")
+    f.bool_value
 
 // A boolean element INSIDE a list, which does have a payload byte.
 pub fn read_list_bool(src: Bytes, c: PqThriftCursor) -> Result<(PqThriftCursor, Bool), PqFault>
-    todo("parquet-nv.pqthrift.read_list_bool")
+    if c.at >= bytes.len(src)
+        return Err(past_end(c.at, 1))
+    Ok((moved(c, c.at + 1, c.last_field_id), byte_of(src, c.at) == 1))
 
 // A list header.
 //
@@ -188,15 +221,53 @@ pub fn read_list_bool(src: Bytes, c: PqThriftCursor) -> Result<(PqThriftCursor, 
 // is the other place a one-byte header stops being one byte.
 pub fn read_list_header(src: Bytes,
                         c: PqThriftCursor) -> Result<(PqThriftCursor, PqThriftList), PqFault>
-    todo("parquet-nv.pqthrift.read_list_header")
+    if c.at >= bytes.len(src)
+        return Err(past_end(c.at, 1))
+    let b = byte_of(src, c.at)
+    let element = type_of_code(b & 15)!
+    var count = b >> 4
+    var after = c.at + 1
+    if count == 15
+        let (value, next) = raw_varint(src, after)!
+        count = value
+        after = next
+    if count < 0
+        return Err(PqThriftLengthPastEnd(count, bytes.len(src) - after, pqfault.in_footer(after)))
+    Ok((moved(c, after, c.last_field_id), PqThriftList { element: element, count: count, at: after }))
 
 // The wire type a type code names.
 pub fn type_of_code(code: Int) -> Result<PqThriftType, PqFault>
-    todo("parquet-nv.pqthrift.type_of_code")
+    match code
+        1  => Ok(PqThriftBoolTrue)
+        2  => Ok(PqThriftBoolFalse)
+        3  => Ok(PqThriftI8)
+        4  => Ok(PqThriftI16)
+        5  => Ok(PqThriftI32)
+        6  => Ok(PqThriftI64)
+        7  => Ok(PqThriftDouble)
+        8  => Ok(PqThriftBinary)
+        9  => Ok(PqThriftList)
+        10 => Ok(PqThriftSet)
+        11 => Ok(PqThriftMap)
+        12 => Ok(PqThriftStruct)
+        _  => Err(PqThriftBadType(code, pqfault.no_where()))
 
 // The type's name, for a fault report and for a dump.
 pub fn type_name(t: PqThriftType) -> Str
-    todo("parquet-nv.pqthrift.type_name")
+    match t
+        PqThriftBoolTrue  => "bool true"
+        PqThriftBoolFalse => "bool false"
+        PqThriftI8        => "i8"
+        PqThriftI16       => "i16"
+        PqThriftI32       => "i32"
+        PqThriftI64       => "i64"
+        PqThriftDouble    => "double"
+        PqThriftBinary    => "binary"
+        PqThriftList      => "list"
+        PqThriftSet       => "set"
+        PqThriftMap       => "map"
+        PqThriftStruct    => "struct"
+        PqThriftStop      => "stop"
 
 // ── Writing ─────────────────────────────────────────────────────────
 
@@ -212,32 +283,81 @@ pub struct PqThriftWriter
 
 // A writer at the start of a struct.
 pub fn writer() -> PqThriftWriter
-    todo("parquet-nv.pqthrift.writer")
+    PqThriftWriter { written: 0, last_field_id: 0, stack: [] }
 
 // A field header, using the shortest encoding the id delta allows.
 pub fn write_field(w: PqThriftWriter, id: Int, kind: PqThriftType,
                    var dst: Cursor) -> Result<(PqThriftWriter, Int), PqFault>
-    todo("parquet-nv.pqthrift.write_field")
+    let delta = id - w.last_field_id
+    let short = delta >= 1 and delta <= 15
+    let want = if short
+        1
+    else
+        1 + zigzag_len(id)
+    let have = dst.remaining()
+    if want > have
+        return Err(PqWriteBufferTooSmall(want, have, pqfault.no_where()))
+    if short
+        dst.put_u8((delta << 4) | code_of(kind))
+    else
+        dst.put_u8(code_of(kind))
+        put_varint(var dst, zig(id))
+    var next = PqThriftWriter { written: w.written + want, last_field_id: id, stack: w.stack }
+    match kind
+        PqThriftStruct => next = begin_struct(next)
+        _              => next = next
+    Ok((next, want))
 
 // The stop byte, and the parent's field id restored.
 pub fn write_stop(w: PqThriftWriter, var dst: Cursor) -> Result<(PqThriftWriter, Int), PqFault>
-    todo("parquet-nv.pqthrift.write_stop")
+    let have = dst.remaining()
+    if have < 1
+        return Err(PqWriteBufferTooSmall(1, have, pqfault.no_where()))
+    dst.put_u8(0)
+    let n = list.len(w.stack)
+    if n == 0
+        return Ok((PqThriftWriter { written: w.written + 1, last_field_id: 0, stack: [] }, 1))
+    Ok((PqThriftWriter { written: w.written + 1, last_field_id: w.stack[n - 1], stack: w.stack[0:n - 1] }, 1))
 
 // An unsigned varint.
 pub fn write_varint(value: Int, var dst: Cursor) -> Result<Int, PqFault>
-    todo("parquet-nv.pqthrift.write_varint")
+    let want = varint_len(value)
+    let have = dst.remaining()
+    if want > have
+        return Err(PqWriteBufferTooSmall(want, have, pqfault.no_where()))
+    put_varint(var dst, value)
+    Ok(want)
 
 // A zigzag varint.
 pub fn write_zigzag(value: Int, var dst: Cursor) -> Result<Int, PqFault>
-    todo("parquet-nv.pqthrift.write_zigzag")
+    write_varint(zig(value), var dst)
 
 // A length-prefixed binary field payload.
 pub fn write_binary(value: Bytes, var dst: Cursor) -> Result<Int, PqFault>
-    todo("parquet-nv.pqthrift.write_binary")
+    let n = bytes.len(value)
+    let want = varint_len(n) + n
+    let have = dst.remaining()
+    if want > have
+        return Err(PqWriteBufferTooSmall(want, have, pqfault.no_where()))
+    put_varint(var dst, n)
+    dst.put_bytes(value)
+    Ok(want)
 
 // A list header.
 pub fn write_list_header(element: PqThriftType, count: Int, var dst: Cursor) -> Result<Int, PqFault>
-    todo("parquet-nv.pqthrift.write_list_header")
+    if count < 15
+        let have = dst.remaining()
+        if have < 1
+            return Err(PqWriteBufferTooSmall(1, have, pqfault.no_where()))
+        dst.put_u8((count << 4) | code_of(element))
+        return Ok(1)
+    let want = 1 + varint_len(count)
+    let have = dst.remaining()
+    if want > have
+        return Err(PqWriteBufferTooSmall(want, have, pqfault.no_where()))
+    dst.put_u8(240 | code_of(element))
+    put_varint(var dst, count)
+    Ok(want)
 
 // How many bytes an unsigned varint of this value takes.
 //
@@ -245,8 +365,151 @@ pub fn write_list_header(element: PqThriftType, count: Int, var dst: Cursor) -> 
 // because a writer that guessed five would size a footer buffer twice
 // as large as it needs.
 pub fn varint_len(value: Int) -> Int
-    todo("parquet-nv.pqthrift.varint_len")
+    var n = 1
+    var v = value >>> 7
+    while v != 0
+        n = n + 1
+        v = v >>> 7
+    n
 
 // How many bytes the zigzag encoding of this value takes.
 pub fn zigzag_len(value: Int) -> Int
-    todo("parquet-nv.pqthrift.zigzag_len")
+    varint_len(zig(value))
+
+
+// A writer inside a new struct: the parent's field id is saved and the
+// delta chain starts again at zero.  `write_field` does this for a
+// field of kind `PqThriftStruct`; a struct that is an element of a list
+// has no field header, so the caller begins it with this.
+pub fn begin_struct(w: PqThriftWriter) -> PqThriftWriter
+    var saved = list.clone(w.stack)
+    list.push(saved, w.last_field_id)
+    PqThriftWriter { written: w.written, last_field_id: 0, stack: saved }
+
+// ── the parts the readers and writers share ─────────────────────────
+
+fn byte_of(src: Bytes, i: Int) -> Int
+    bytes.byte_at(src, i) ?? 0
+
+fn past_end(at: Int, want: Int) -> PqFault
+    PqThriftLengthPastEnd(want, 0, pqfault.in_footer(at))
+
+fn moved(c: PqThriftCursor, at: Int, last: Int) -> PqThriftCursor
+    PqThriftCursor { at: at, last_field_id: last, stack: c.stack }
+
+fn unzig(v: Int) -> Int
+    (v >>> 1) ^ (0 - (v & 1))
+
+fn zig(v: Int) -> Int
+    (v << 1) ^ (v >> 63)
+
+// An unsigned varint and the position after it.  Ten bytes carry 64
+// bits, so a continuation bit on the tenth byte is a varint with no end.
+fn raw_varint(src: Bytes, at: Int) -> Result<(Int, Int), PqFault>
+    var value = 0
+    var shift = 0
+    var i = at
+    loop
+        if i >= bytes.len(src) or shift > 63
+            return Err(PqThriftBadVarint(pqfault.in_footer(at)))
+        let b = byte_of(src, i)
+        value = value | ((b & 127) << shift)
+        i = i + 1
+        if (b & 128) == 0
+            return Ok((value, i))
+        shift = shift + 7
+
+fn put_varint(var dst: Cursor, value: Int)
+    var v = value
+    loop
+        if (v >>> 7) == 0
+            dst.put_u8(v & 127)
+            return
+        dst.put_u8((v & 127) | 128)
+        v = v >>> 7
+
+fn code_of(t: PqThriftType) -> Int
+    match t
+        PqThriftBoolTrue  => 1
+        PqThriftBoolFalse => 2
+        PqThriftI8        => 3
+        PqThriftI16       => 4
+        PqThriftI32       => 5
+        PqThriftI64       => 6
+        PqThriftDouble    => 7
+        PqThriftBinary    => 8
+        PqThriftList      => 9
+        PqThriftSet       => 10
+        PqThriftMap       => 11
+        PqThriftStruct    => 12
+        PqThriftStop      => 0
+
+// A value of this type stepped over.  `depth` bounds the nesting a
+// hostile footer can ask for.
+fn skip_value(src: Bytes, c: PqThriftCursor, kind: PqThriftType, depth: Int) -> Result<PqThriftCursor, PqFault>
+    if depth > 64
+        return Err(PqThriftBadType(12, pqfault.in_footer(c.at)))
+    match kind
+        PqThriftBoolTrue  => Ok(c)
+        PqThriftBoolFalse => Ok(c)
+        PqThriftStop      => Ok(c)
+        PqThriftI8        => skip_bytes(src, c, 1)
+        PqThriftDouble    => skip_bytes(src, c, 8)
+        PqThriftI16       => skip_varint(src, c)
+        PqThriftI32       => skip_varint(src, c)
+        PqThriftI64       => skip_varint(src, c)
+        PqThriftBinary    =>
+            let p = read_binary_span(src, c)!
+            Ok(p.0)
+        PqThriftList      => skip_collection(src, c, depth)
+        PqThriftSet       => skip_collection(src, c, depth)
+        PqThriftMap       => skip_map(src, c, depth)
+        PqThriftStruct    => skip_struct(src, c, depth)
+
+fn skip_bytes(src: Bytes, c: PqThriftCursor, n: Int) -> Result<PqThriftCursor, PqFault>
+    if c.at + n > bytes.len(src)
+        return Err(past_end(c.at, n))
+    Ok(moved(c, c.at + n, c.last_field_id))
+
+fn skip_varint(src: Bytes, c: PqThriftCursor) -> Result<PqThriftCursor, PqFault>
+    let (_, next) = raw_varint(src, c.at)!
+    Ok(moved(c, next, c.last_field_id))
+
+fn skip_collection(src: Bytes, c: PqThriftCursor, depth: Int) -> Result<PqThriftCursor, PqFault>
+    let (after, h) = read_list_header(src, c)!
+    var cur = after
+    for _ in 0..h.count
+        cur = skip_element(src, cur, h.element, depth + 1)!
+    Ok(cur)
+
+// A list or map element.  A boolean element has a payload byte, which a
+// boolean field does not.
+fn skip_element(src: Bytes, c: PqThriftCursor, kind: PqThriftType, depth: Int) -> Result<PqThriftCursor, PqFault>
+    match kind
+        PqThriftBoolTrue  => skip_bytes(src, c, 1)
+        PqThriftBoolFalse => skip_bytes(src, c, 1)
+        _                 => skip_value(src, c, kind, depth)
+
+fn skip_map(src: Bytes, c: PqThriftCursor, depth: Int) -> Result<PqThriftCursor, PqFault>
+    let (n, next) = raw_varint(src, c.at)!
+    var cur = moved(c, next, c.last_field_id)
+    if n == 0
+        return Ok(cur)
+    if cur.at >= bytes.len(src)
+        return Err(past_end(cur.at, 1))
+    let types = byte_of(src, cur.at)
+    let key = type_of_code(types >> 4)!
+    let value = type_of_code(types & 15)!
+    cur = moved(cur, cur.at + 1, cur.last_field_id)
+    for _ in 0..n
+        cur = skip_element(src, cur, key, depth + 1)!
+        cur = skip_element(src, cur, value, depth + 1)!
+    Ok(cur)
+
+fn skip_struct(src: Bytes, c: PqThriftCursor, depth: Int) -> Result<PqThriftCursor, PqFault>
+    var cur = enter_struct(c)
+    loop
+        let (after, f) = read_field(src, cur)!
+        match f.kind
+            PqThriftStop => return leave_struct(after)
+            _            => cur = skip_value(src, after, f.kind, depth + 1)!

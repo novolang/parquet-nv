@@ -2,8 +2,6 @@
 // repetition that makes a column nested, and the flattening that turns
 // a tree into the column chunks a row group carries.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // PARQUET HAS SIX PHYSICAL TYPES AND EVERYTHING ELSE IS AN ANNOTATION.
 // `BOOLEAN`, `INT32`, `INT64`, `FLOAT`, `DOUBLE`, `BYTE_ARRAY` and
 // `FIXED_LEN_BYTE_ARRAY` — that is the whole of what a page stores.  A
@@ -35,6 +33,8 @@
 // wrong is how a nested column decodes into values at the wrong depth,
 // which looks like data rather than an error.
 
+use std.list
+use std.str
 use pqfault
 
 // What a page actually stores.
@@ -179,21 +179,27 @@ pub struct PqSchema
 //     println(e.name)
 // ```
 pub fn leaf(name: Str, repetition: PqRepetition, physical: PqPhysical) -> PqSchemaElement
-    todo("parquet-nv.pqtype.leaf")
+    PqSchemaElement { name: name, repetition: repetition, physical: physical, type_length: 0,
+                      converted: PqConvNone, logical: PqLogNone, children: [], field_id: 0 - 1 }
 
 // A leaf with a logical annotation.
 pub fn annotated_leaf(name: Str, repetition: PqRepetition, physical: PqPhysical, type_length: Int,
                       logical: PqLogical) -> PqSchemaElement
-    todo("parquet-nv.pqtype.annotated_leaf")
+    PqSchemaElement { name: name, repetition: repetition, physical: physical, type_length: type_length,
+                      converted: converted_of(logical), logical: logical, children: [], field_id: 0 - 1 }
 
 // A group element.
 pub fn group(name: Str, repetition: PqRepetition, children: [PqSchemaElement]) -> PqSchemaElement
-    todo("parquet-nv.pqtype.group")
+    PqSchemaElement { name: name, repetition: repetition, physical: PqInt32, type_length: 0,
+                      converted: PqConvNone, logical: PqLogNone, children: list.clone(children),
+                      field_id: 0 - 1 }
 
 // A group with a structural annotation — `LIST` or `MAP`.
 pub fn annotated_group(name: Str, repetition: PqRepetition, logical: PqLogical,
                        children: [PqSchemaElement]) -> PqSchemaElement
-    todo("parquet-nv.pqtype.annotated_group")
+    PqSchemaElement { name: name, repetition: repetition, physical: PqInt32, type_length: 0,
+                      converted: converted_of(logical), logical: logical, children: list.clone(children),
+                      field_id: 0 - 1 }
 
 // The three-level `LIST` shape, built.
 //
@@ -204,17 +210,20 @@ pub fn annotated_group(name: Str, repetition: PqRepetition, logical: PqLogical,
 // four times out of five, and `check_schema` refuses every one of those
 // ways.
 pub fn list_of(name: Str, repetition: PqRepetition, element: PqSchemaElement) -> PqSchemaElement
-    todo("parquet-nv.pqtype.list_of")
+    let inner = group("list", PqRepeated, [element])
+    annotated_group(name, repetition, PqLogList, [inner])
 
 // The three-level `MAP` shape, built — `key_value` with a required
 // `key` and an optional `value`.
 pub fn map_of(name: Str, repetition: PqRepetition, key: PqSchemaElement,
               value: PqSchemaElement) -> PqSchemaElement
-    todo("parquet-nv.pqtype.map_of")
+    let inner = group("key_value", PqRepeated, [key, value])
+    annotated_group(name, repetition, PqLogMap, [inner])
 
 // A schema from a root, with its leaves flattened.
 pub fn schema(root: PqSchemaElement) -> Result<PqSchema, PqFault>
-    todo("parquet-nv.pqtype.schema")
+    let cols = leaves(root)!
+    Ok(PqSchema { root: root, columns: cols })
 
 // A schema from the FLAT element list the thrift footer actually
 // carries.
@@ -226,11 +235,19 @@ pub fn schema(root: PqSchemaElement) -> Result<PqSchema, PqFault>
 // absent is a LEAF, and treating it as a group with zero children
 // silently shifts every element after it.
 pub fn schema_of_flat(elements: [PqSchemaElement], child_counts: [Int]) -> Result<PqSchema, PqFault>
-    todo("parquet-nv.pqtype.schema_of_flat")
+    if list.len(elements) == 0 or list.len(elements) != list.len(child_counts)
+        return Err(PqSchemaColumnMismatch(list.len(child_counts), list.len(elements), pqfault.in_footer(0 - 1)))
+    let (root, used) = rebuild(elements, child_counts, 0, 0)!
+    if used != list.len(elements)
+        return Err(PqSchemaColumnMismatch(list.len(elements), used, pqfault.in_footer(0 - 1)))
+    schema(root)
 
 // The flat pre-order list and the child counts a footer needs.
 pub fn flatten_schema(s: PqSchema) -> ([PqSchemaElement], [Int])
-    todo("parquet-nv.pqtype.flatten_schema")
+    var elements: [PqSchemaElement] = []
+    var counts: [Int] = []
+    flatten_into(s.root, var elements, var counts)
+    (elements, counts)
 
 // The leaves of a schema tree, in the pre-order walk the column chunks
 // are in.
@@ -239,7 +256,13 @@ pub fn flatten_schema(s: PqSchema) -> ([PqSchemaElement], [Int])
 // chunk per leaf, in this order, and a reader whose walk differs reads
 // every column as its neighbour.
 pub fn leaves(root: PqSchemaElement) -> Result<[PqColumn], PqFault>
-    todo("parquet-nv.pqtype.leaves")
+    match root.repetition
+        PqRepeated => return Err(PqBadRepetition(root.name, pqfault.in_footer(0 - 1)))
+        _          => 0
+    var out: [PqColumn] = []
+    for child in root.children
+        walk(child, [], var out)
+    Ok(out)
 
 // The maximum definition level on the path to a leaf.
 //
@@ -248,7 +271,12 @@ pub fn leaves(root: PqSchemaElement) -> Result<[PqColumn], PqFault>
 // null occurred, which is what lets Parquet store a null three levels
 // deep in one integer.
 pub fn max_definition_level(path: [PqSchemaElement]) -> Int
-    todo("parquet-nv.pqtype.max_definition_level")
+    var n = 0
+    for e in path
+        match e.repetition
+            PqRequired => n = n
+            _          => n = n + 1
+    n
 
 // The maximum repetition level on the path to a leaf.
 //
@@ -256,15 +284,26 @@ pub fn max_definition_level(path: [PqSchemaElement]) -> Int
 // anywhere, which is the common case and the one where the repetition
 // stream is omitted entirely.
 pub fn max_repetition_level(path: [PqSchemaElement]) -> Int
-    todo("parquet-nv.pqtype.max_repetition_level")
+    var n = 0
+    for e in path
+        match e.repetition
+            PqRepeated => n = n + 1
+            _          => n = n
+    n
 
 // The column with this dotted path, or a fault naming it.
 pub fn column(s: PqSchema, path: Str) -> Result<PqColumn, PqFault>
-    todo("parquet-nv.pqtype.column")
+    let i = column_index(s, path)
+    if i < 0
+        return Err(PqNoSuchColumn(path, pqfault.in_footer(0 - 1)))
+    Ok(s.columns[i])
 
 // The index of the column with this path, or `-1`.
 pub fn column_index(s: PqSchema, path: Str) -> Int
-    todo("parquet-nv.pqtype.column_index")
+    for i in 0..list.len(s.columns)
+        if s.columns[i].path == path
+            return i
+    0 - 1
 
 // The columns a projection names, in the projection's order.
 //
@@ -272,7 +311,20 @@ pub fn column_index(s: PqSchema, path: Str) -> Int
 // is what a caller asking for `orders` means and what a reader that
 // matched paths literally would answer nothing for.
 pub fn project(s: PqSchema, paths: [Str]) -> Result<[PqColumn], PqFault>
-    todo("parquet-nv.pqtype.project")
+    var out: [PqColumn] = []
+    var seen: [Int] = []
+    for p in paths
+        var found = false
+        for i in 0..list.len(s.columns)
+            let c = s.columns[i]
+            if c.path == p or str.starts_with(c.path, p + ".")
+                found = true
+                if not list.contains(seen, i)
+                    list.push(seen, i)
+                    list.push(out, c)
+        if not found
+            return Err(PqNoSuchColumn(p, pqfault.in_footer(0 - 1)))
+    Ok(out)
 
 // How many bytes one value of a fixed-width physical type occupies.
 //
@@ -281,23 +333,59 @@ pub fn project(s: PqSchema, paths: [Str]) -> Result<[PqColumn], PqFault>
 // in a `PLAIN` page is one BIT — the same trap Arrow has, and the
 // reason this does not answer "bytes" for it.
 pub fn fixed_width_bytes(physical: PqPhysical, type_length: Int) -> Int
-    todo("parquet-nv.pqtype.fixed_width_bytes")
+    match physical
+        PqBoolean          => 0
+        PqInt32            => 4
+        PqInt64            => 8
+        PqInt96            => 12
+        PqFloat            => 4
+        PqDouble           => 8
+        PqByteArray        => 0
+        PqFixedLenByteArray => type_length
 
 // Whether values of this physical type are one bit each.
 pub fn is_bit_packed_physical(physical: PqPhysical) -> Bool
-    todo("parquet-nv.pqtype.is_bit_packed_physical")
+    match physical
+        PqBoolean => true
+        _         => false
 
 // The physical type's name as the footer spells it.
 pub fn physical_name(p: PqPhysical) -> Str
-    todo("parquet-nv.pqtype.physical_name")
+    match p
+        PqBoolean           => "BOOLEAN"
+        PqInt32             => "INT32"
+        PqInt64             => "INT64"
+        PqInt96             => "INT96"
+        PqFloat             => "FLOAT"
+        PqDouble            => "DOUBLE"
+        PqByteArray         => "BYTE_ARRAY"
+        PqFixedLenByteArray => "FIXED_LEN_BYTE_ARRAY"
 
 // The repetition's name.
 pub fn repetition_name(r: PqRepetition) -> Str
-    todo("parquet-nv.pqtype.repetition_name")
+    match r
+        PqRequired => "REQUIRED"
+        PqOptional => "OPTIONAL"
+        PqRepeated => "REPEATED"
 
 // The logical annotation's name.
 pub fn logical_name(l: PqLogical) -> Str
-    todo("parquet-nv.pqtype.logical_name")
+    match l
+        PqLogNone                     => "NONE"
+        PqLogString                   => "STRING"
+        PqLogEnum                     => "ENUM"
+        PqLogDecimal(p, s)            => "DECIMAL(${p}, ${s})"
+        PqLogDate                     => "DATE"
+        PqLogTime(utc, u)             => "TIME(${unit_name(u)}, ${utc})"
+        PqLogTimestamp(utc, u)        => "TIMESTAMP(${unit_name(u)}, ${utc})"
+        PqLogInteger(bits, signed)    => "INTEGER(${bits}, ${signed})"
+        PqLogJson                     => "JSON"
+        PqLogBson                     => "BSON"
+        PqLogUuid                     => "UUID"
+        PqLogFloat16                  => "FLOAT16"
+        PqLogList                     => "LIST"
+        PqLogMap                      => "MAP"
+        PqLogUnknown(name)            => "UNKNOWN(${name})"
 
 // The annotation that applies, given both systems.
 //
@@ -306,12 +394,38 @@ pub fn logical_name(l: PqLogical) -> Str
 // is NOT adjusted to UTC has no `ConvertedType` spelling at all.  Where
 // only the converted type is present, this promotes it.
 pub fn logical_of(e: PqSchemaElement) -> PqLogical
-    todo("parquet-nv.pqtype.logical_of")
+    match e.logical
+        PqLogNone => promoted(e.converted)
+        other     => other
 
 // The converted type an annotation promotes from, for a writer that
 // must emit both.
 pub fn converted_of(l: PqLogical) -> PqConverted
-    todo("parquet-nv.pqtype.converted_of")
+    match l
+        PqLogString => PqConvUtf8
+        PqLogEnum => PqConvEnum
+        PqLogDecimal(_, _) => PqConvDecimal
+        PqLogDate => PqConvDate
+        PqLogTime(utc, u) =>
+            if not utc
+                return PqConvNone
+            match u
+                PqMillis => PqConvTimeMillis
+                PqMicros => PqConvTimeMicros
+                PqNanos  => PqConvNone
+        PqLogTimestamp(utc, u) =>
+            if not utc
+                return PqConvNone
+            match u
+                PqMillis => PqConvTimestampMillis
+                PqMicros => PqConvTimestampMicros
+                PqNanos  => PqConvNone
+        PqLogInteger(bits, signed) => integer_converted(bits, signed)
+        PqLogJson => PqConvJson
+        PqLogBson => PqConvBson
+        PqLogList => PqConvList
+        PqLogMap => PqConvMap
+        _ => PqConvNone
 
 // Whether an element's two annotations disagree.
 //
@@ -320,23 +434,50 @@ pub fn converted_of(l: PqLogical) -> PqConverted
 // it mattered — a decimal whose two scales differ is a column somebody
 // is reading wrong somewhere.
 pub fn converted_disagrees(e: PqSchemaElement) -> Bool
-    todo("parquet-nv.pqtype.converted_disagrees")
+    if e.converted == PqConvNone
+        return false
+    match e.logical
+        PqLogNone => return false
+        PqLogMap  =>
+            return e.converted != PqConvMap and e.converted != PqConvMapKeyValue
+        other     => return converted_of(other) != e.converted
 
 // Every way an element is wrong on its own — a repeated root, a
 // `FIXED_LEN_BYTE_ARRAY` with no type length, a decimal whose precision
 // does not fit its width, a `LIST` whose three levels are not the
 // specification's.
 pub fn check_element(e: PqSchemaElement) -> [PqFault]
-    todo("parquet-nv.pqtype.check_element")
+    var out: [PqFault] = []
+    let here = pqfault.in_footer(0 - 1)
+    if is_group(e)
+        check_group(e, var out)
+    else
+        check_leaf(e, var out)
+    for child in e.children
+        for f in check_element(child)
+            list.push(out, f)
+    out
 
 // Every way a schema is wrong, its elements' faults included, with
 // duplicate column paths reported.
 pub fn check_schema(s: PqSchema) -> [PqFault]
-    todo("parquet-nv.pqtype.check_schema")
+    var out: [PqFault] = []
+    match s.root.repetition
+        PqRepeated => list.push(out, PqBadRepetition(s.root.name, pqfault.in_footer(0 - 1)))
+        _          => 0
+    for f in check_element(s.root)
+        list.push(out, f)
+    var seen: [Str] = []
+    for c in s.columns
+        if list.contains(seen, c.path)
+            list.push(out, PqDuplicatePath(c.path, pqfault.in_footer(0 - 1)))
+        else
+            list.push(seen, c.path)
+    out
 
 // Whether a schema passes every check.
 pub fn schema_ok(s: PqSchema) -> Bool
-    todo("parquet-nv.pqtype.schema_ok")
+    list.len(check_schema(s)) == 0
 
 // How many digits a decimal of this many bytes can hold.
 //
@@ -344,4 +485,163 @@ pub fn schema_ok(s: PqSchema) -> Bool
 // holds `floor(log10(2^(8n-1) - 1))` digits, and a writer that declared
 // more has written a file whose values cannot be represented.
 pub fn decimal_max_precision(bytes_wide: Int) -> Int
-    todo("parquet-nv.pqtype.decimal_max_precision")
+    if bytes_wide <= 0
+        return 0
+    var v = 1.0
+    for _ in 0..(8 * bytes_wide - 1)
+        v = v * 2.0
+    var digits = 0
+    while v >= 10.0
+        v = v / 10.0
+        digits = digits + 1
+    digits
+
+
+// ── the parts the constructors and checks share ─────────────────────
+
+fn unit_name(u: PqTimeUnit) -> Str
+    match u
+        PqMillis => "MILLIS"
+        PqMicros => "MICROS"
+        PqNanos  => "NANOS"
+
+// The annotation a converted type alone promotes to.  A `DECIMAL`
+// carries its precision and scale in two schema fields the footer
+// reader folds into the logical type before this is asked.
+fn promoted(c: PqConverted) -> PqLogical
+    match c
+        PqConvNone => PqLogNone
+        PqConvUtf8 => PqLogString
+        PqConvMap => PqLogMap
+        PqConvMapKeyValue => PqLogMap
+        PqConvList => PqLogList
+        PqConvEnum => PqLogEnum
+        PqConvDecimal => PqLogUnknown("DECIMAL")
+        PqConvDate => PqLogDate
+        PqConvTimeMillis => PqLogTime(true, PqMillis)
+        PqConvTimeMicros => PqLogTime(true, PqMicros)
+        PqConvTimestampMillis => PqLogTimestamp(true, PqMillis)
+        PqConvTimestampMicros => PqLogTimestamp(true, PqMicros)
+        PqConvUint8 => PqLogInteger(8, false)
+        PqConvUint16 => PqLogInteger(16, false)
+        PqConvUint32 => PqLogInteger(32, false)
+        PqConvUint64 => PqLogInteger(64, false)
+        PqConvInt8 => PqLogInteger(8, true)
+        PqConvInt16 => PqLogInteger(16, true)
+        PqConvInt32 => PqLogInteger(32, true)
+        PqConvInt64 => PqLogInteger(64, true)
+        PqConvJson => PqLogJson
+        PqConvBson => PqLogBson
+        PqConvInterval => PqLogUnknown("INTERVAL")
+
+fn integer_converted(bits: Int, signed: Bool) -> PqConverted
+    if signed
+        match bits
+            8  => PqConvInt8
+            16 => PqConvInt16
+            32 => PqConvInt32
+            64 => PqConvInt64
+            _  => PqConvNone
+    else
+        match bits
+            8  => PqConvUint8
+            16 => PqConvUint16
+            32 => PqConvUint32
+            64 => PqConvUint64
+            _  => PqConvNone
+
+// A group has children; a leaf has none.  The footer says the same
+// with `num_children`.
+fn is_group(e: PqSchemaElement) -> Bool
+    list.len(e.children) > 0
+
+fn check_leaf(e: PqSchemaElement, var out: [PqFault])
+    let here = pqfault.in_footer(0 - 1)
+    match e.physical
+        PqFixedLenByteArray =>
+            if e.type_length <= 0
+                list.push(out, PqBadTypeLength(e.type_length, here))
+        _ => 0
+    match e.logical
+        PqLogDecimal(p, s) =>
+            if p <= 0 or s < 0 or s > p
+                list.push(out, PqBadDecimal(p, s, here))
+            else
+                if p > decimal_room(e)
+                    list.push(out, PqBadDecimal(p, s, here))
+        _ => 0
+
+// The most digits the leaf's physical type can hold, or a huge number
+// for a variable-width one.
+fn decimal_room(e: PqSchemaElement) -> Int
+    match e.physical
+        PqInt32             => 9
+        PqInt64             => 18
+        PqFixedLenByteArray => decimal_max_precision(e.type_length)
+        _                   => 1000000
+
+fn check_group(e: PqSchemaElement, var out: [PqFault])
+    let here = pqfault.in_footer(0 - 1)
+    match e.logical
+        PqLogList =>
+            if list.len(e.children) != 1
+                list.push(out, PqBadRepetition(e.name, here))
+            else
+                if e.children[0].repetition != PqRepeated
+                    list.push(out, PqBadRepetition(e.name, here))
+        PqLogMap  =>
+            if list.len(e.children) != 1
+                list.push(out, PqBadRepetition(e.name, here))
+            else
+                let kv = e.children[0]
+                if kv.repetition != PqRepeated or list.len(kv.children) != 2
+                    list.push(out, PqBadRepetition(e.name, here))
+                else
+                    if kv.children[0].repetition != PqRequired
+                        list.push(out, PqBadRepetition(e.name, here))
+        _         => 0
+
+// The tree rebuilt from the footer's pre-order list: the element at
+// `i`, then as many of the following elements as it has children, each
+// with their own.  Answers the element and the index after it.
+fn rebuild(elements: [PqSchemaElement], counts: [Int], i: Int,
+           depth: Int) -> Result<(PqSchemaElement, Int), PqFault>
+    if i >= list.len(elements) or depth > 64
+        return Err(PqSchemaColumnMismatch(list.len(elements), i, pqfault.in_footer(0 - 1)))
+    let e = elements[i]
+    var next = i + 1
+    var kids: [PqSchemaElement] = []
+    for _ in 0..counts[i]
+        let (child, after) = rebuild(elements, counts, next, depth + 1)!
+        list.push(kids, child)
+        next = after
+    Ok((PqSchemaElement { name: e.name, repetition: e.repetition, physical: e.physical,
+                          type_length: e.type_length, converted: e.converted,
+                          logical: e.logical, children: kids, field_id: e.field_id }, next))
+
+fn flatten_into(e: PqSchemaElement, var elements: [PqSchemaElement], var counts: [Int])
+    list.push(elements, PqSchemaElement { name: e.name, repetition: e.repetition,
+                                          physical: e.physical, type_length: e.type_length,
+                                          converted: e.converted, logical: e.logical,
+                                          children: [], field_id: e.field_id })
+    list.push(counts, list.len(e.children))
+    for child in e.children
+        flatten_into(child, var elements, var counts)
+
+// Appends the leaves under `e`, whose ancestors (root excluded) are
+// `above`.
+fn walk(e: PqSchemaElement, above: [PqSchemaElement], var out: [PqColumn])
+    var path = list.clone(above)
+    list.push(path, e)
+    if list.len(e.children) == 0
+        var segments: [Str] = []
+        for p in path
+            list.push(segments, p.name)
+        list.push(out, PqColumn { path: str.join(segments, "."), segments: segments,
+                                  physical: e.physical, type_length: e.type_length,
+                                  logical: logical_of(e),
+                                  max_definition_level: max_definition_level(path),
+                                  max_repetition_level: max_repetition_level(path) })
+    else
+        for child in e.children
+            walk(child, path, var out)

@@ -1,8 +1,6 @@
 // pqcomp.nv — page compression: three codecs through the published
 // packages, three named as unavailable, one refused.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // PARQUET COMPRESSES PER PAGE, WHICH IS WHY THIS IS SMALL.  A page's
 // payload is one complete stream of its codec — a gzip stream, a zstd
 // frame, an LZ4 block — with its uncompressed size in the page header.
@@ -46,8 +44,13 @@
 // destination cursor, so the budget is the buffer the caller already
 // sized, and `PqPageTooLarge` is answered before anything is read.
 
+use std.bytes
+use std.list
 use arrowbuf
+use deflate
 use flate
+use inflate
+use lz4block
 use pqfault
 use pqmeta
 use zstddec
@@ -76,19 +79,21 @@ pub struct PqCodecConfig
 
 // The configuration a reader gets when it says nothing.
 pub fn default_config() -> PqCodecConfig
-    todo("parquet-nv.pqcomp.default_config")
+    PqCodecConfig { gzip_format: GzipWrapped, zstd_window_limit: 134217728, zstd_level: 3 }
 
 // The flate-nv format a `GZIP` page is read as.
 pub fn gzip_format(cfg: PqCodecConfig) -> flate.FlateFormat
-    todo("parquet-nv.pqcomp.gzip_format")
+    cfg.gzip_format
 
 // A zstd decoder configured with the caller's window limit.
 pub fn zstd_decoder(cfg: PqCodecConfig) -> zstddec.ZstDecoder
-    todo("parquet-nv.pqcomp.zstd_decoder")
+    zstddec.with_window_limit(zstddec.decoder(), cfg.zstd_window_limit)
 
 // A zstd encoder at the configured level.
 pub fn zstd_encoder(cfg: PqCodecConfig) -> Result<zstdenc.ZstEncoder, PqFault>
-    todo("parquet-nv.pqcomp.zstd_encoder")
+    match zstdenc.level(cfg.zstd_level)
+        Ok(l)  => Ok(zstdenc.encoder(l))
+        Err(f) => Err(PqCodecFailed("ZSTD", f.message(), pqfault.no_where()))
 
 // A decompressor a caller supplies for a codec this build does not
 // have.
@@ -120,19 +125,24 @@ pub struct PqDecompressor
 //     println("${list.len(pqcomp.no_decompressors())}")
 // ```
 pub fn no_decompressors() -> [PqDecompressor]
-    todo("parquet-nv.pqcomp.no_decompressors")
+    []
 
 // A decompressor for a codec, built from two named functions.
 pub fn decompressor(codec: PqCodec, sized_by: fn(Bytes, Int, Int) -> Int,
                     run: fn(Bytes, Int, Int) -> Bytes) -> PqDecompressor
-    todo("parquet-nv.pqcomp.decompressor")
+    PqDecompressor { codec: codec, sized_by: sized_by, run: run }
 
 // Whether this build can decompress a codec without help.
 //
 // True for `UNCOMPRESSED`, `GZIP`, `ZSTD` and `LZ4_RAW`; false for
 // `SNAPPY`, `BROTLI`, `LZO` and the deprecated `LZ4`.
 pub fn is_native(codec: PqCodec) -> Bool
-    todo("parquet-nv.pqcomp.is_native")
+    match codec
+        PqUncompressed => true
+        PqGzip         => true
+        PqZstd         => true
+        PqLz4Raw       => true
+        _              => false
 
 // Whether a codec can be read at all, given what the caller supplied.
 //
@@ -141,14 +151,26 @@ pub fn is_native(codec: PqCodec) -> Bool
 // refusal that should happen at open time and name the codec, not on
 // page 4000.
 pub fn can_read(codec: PqCodec, supplied: [PqDecompressor]) -> Bool
-    todo("parquet-nv.pqcomp.can_read")
+    if is_native(codec)
+        return true
+    for d in supplied
+        if d.codec == codec
+            return true
+    false
 
 // Every codec a file uses that this build cannot read.
 //
 // One call over a footer, answering names a caller can put in one
 // message.
 pub fn unreadable_codecs(m: PqFileMeta, supplied: [PqDecompressor]) -> [Str]
-    todo("parquet-nv.pqcomp.unreadable_codecs")
+    var out: [Str] = []
+    for g in m.row_groups
+        for c in g.columns
+            if not can_read(c.codec, supplied)
+                let name = pqmeta.codec_name(c.codec)
+                if not list.contains(out, name)
+                    list.push(out, name)
+    out
 
 // Decompress a page payload into a cursor the caller sized.
 //
@@ -161,7 +183,7 @@ pub fn unreadable_codecs(m: PqFileMeta, supplied: [PqDecompressor]) -> [Str]
 pub fn decompress_into(src: Bytes, payload: arrowbuf.ArrowBuffer, codec: PqCodec,
                        uncompressed_size: Int, supplied: [PqDecompressor],
                        var dst: Cursor) -> Result<Int, PqFault>
-    todo("parquet-nv.pqcomp.decompress_into")
+    decompress_with(default_config(), src, payload, codec, uncompressed_size, supplied, var dst)
 
 // Decompress a page payload, allocating.
 //
@@ -171,7 +193,13 @@ pub fn decompress_into(src: Bytes, payload: arrowbuf.ArrowBuffer, codec: PqCodec
 // anything is allocated.
 pub fn decompress(src: Bytes, payload: arrowbuf.ArrowBuffer, codec: PqCodec, uncompressed_size: Int,
                   limit: Int, supplied: [PqDecompressor]) -> Result<Bytes, PqFault>
-    todo("parquet-nv.pqcomp.decompress")
+    if uncompressed_size > limit
+        return Err(PqPageTooLarge(uncompressed_size, limit, pqfault.no_where()))
+    if uncompressed_size < 0
+        return Err(PqDecompressedSizeWrong(uncompressed_size, 0, pqfault.no_where()))
+    var dst = bytes.cursor_le(bytes.zeros(uncompressed_size))
+    let n = decompress_into(src, payload, codec, uncompressed_size, supplied, var dst)!
+    Ok(bytes.slice(dst.finish(), 0, n))
 
 // ── Writing ─────────────────────────────────────────────────────────
 
@@ -182,7 +210,7 @@ pub fn decompress(src: Bytes, payload: arrowbuf.ArrowBuffer, codec: PqCodec, unc
 // writer would have to invent a default for, and the size difference
 // against ZSTD does not pay for the decision.
 pub fn writable_codecs() -> [PqCodec]
-    todo("parquet-nv.pqcomp.writable_codecs")
+    [PqUncompressed, PqGzip, PqZstd, PqLz4Raw]
 
 // An upper bound on the compressed size of `n` bytes under a codec.
 //
@@ -191,12 +219,32 @@ pub fn writable_codecs() -> [PqCodec]
 // the number this answers and the reason a writer that assumed "at
 // most the input" corrupts on random data.
 pub fn compress_bound(codec: PqCodec, n: Int) -> Result<Int, PqFault>
-    todo("parquet-nv.pqcomp.compress_bound")
+    match codec
+        PqUncompressed => Ok(n)
+        PqGzip         => Ok(n + (n >> 3) + 64)
+        PqZstd         => Ok(zstdenc.compress_bound(n))
+        PqLz4Raw       => Ok(lz4block.compress_bound(n))
+        other          => Err(PqCodecUnavailable(pqmeta.codec_name(other), pqfault.no_where()))
 
 // Compress a page payload into a cursor the caller sized.
 pub fn compress_into(src: Bytes, at: Int, len: Int, codec: PqCodec,
                      var dst: Cursor) -> Result<Int, PqFault>
-    todo("parquet-nv.pqcomp.compress_into")
+    let cfg = default_config()
+    if at < 0 or len < 0 or at + len > bytes.len(src)
+        return Err(PqRangeShort(at + len, bytes.len(src), pqfault.no_where()))
+    let input = bytes.slice(src, at, at + len)
+    var out = bytes.zeros(0)
+    match codec
+        PqUncompressed => out = bytes.clone(input)
+        PqGzip         => out = deflate.compress(input, cfg.gzip_format, flate.balanced())
+        PqZstd         => out = zstd_block(input, cfg)!
+        PqLz4Raw       => out = lz4_block(input)!
+        other => return Err(PqCodecUnavailable(pqmeta.codec_name(other), pqfault.no_where()))
+    let have = dst.remaining()
+    if bytes.len(out) > have
+        return Err(PqWriteBufferTooSmall(bytes.len(out), have, pqfault.no_where()))
+    dst.put_bytes(out)
+    Ok(bytes.len(out))
 
 // Whether a writer should store this page uncompressed after all.
 //
@@ -205,4 +253,72 @@ pub fn compress_into(src: Bytes, at: Int, len: Int, codec: PqCodec,
 // decompression.  Published because a writer that always compressed
 // would produce the pages whose flag readers get wrong.
 pub fn should_store_raw(compressed: Int, uncompressed: Int) -> Bool
-    todo("parquet-nv.pqcomp.should_store_raw")
+    compressed >= uncompressed
+
+
+// `decompress_into` under a caller's configuration: the zstd window limit
+// is the configured one.
+pub fn decompress_with(cfg: PqCodecConfig, src: Bytes, payload: arrowbuf.ArrowBuffer,
+                       codec: PqCodec, uncompressed_size: Int, supplied: [PqDecompressor],
+                       var dst: Cursor) -> Result<Int, PqFault>
+    let have = dst.remaining()
+    if uncompressed_size > have
+        return Err(PqPageTooLarge(uncompressed_size, have, pqfault.no_where()))
+    if uncompressed_size < 0 or payload.start < 0 or payload.len < 0 or payload.start + payload.len > bytes.len(src)
+        return Err(PqDecompressedSizeWrong(uncompressed_size, 0, pqfault.no_where()))
+    let name = pqmeta.codec_name(codec)
+    var out = bytes.zeros(0)
+    match codec
+        PqUncompressed => out = bytes.slice(src, payload.start, payload.start + payload.len)
+        PqGzip =>
+            let d = inflate.with_limit(inflate.inflater(cfg.gzip_format), uncompressed_size)
+            let (d2, first) = inflate.feed(d, bytes.slice(src, payload.start, payload.start + payload.len))
+            match inflate.finish(d2)
+                Ok(rest) => out = bytes.concat([first, rest])
+                Err(f)   => return Err(PqCodecFailed(name, f.message(), pqfault.no_where()))
+        PqZstd =>
+            let d = zstddec.with_limit(zstd_decoder(cfg), uncompressed_size)
+            let (d2, first) = zstddec.feed(d, bytes.slice(src, payload.start, payload.start + payload.len))
+            match zstddec.finish(d2)
+                Ok(rest) => out = bytes.concat([first, rest])
+                Err(f)   => return Err(PqCodecFailed(name, f.message(), pqfault.no_where()))
+        PqLz4Raw =>
+            match lz4block.decompress(bytes.slice(src, payload.start, payload.start + payload.len), uncompressed_size)
+                Ok(b)  => out = bytes.clone(b)
+                Err(f) => return Err(PqCodecFailed(name, f.message(), pqfault.no_where()))
+        other =>
+            out = supplied_run(src, payload, other, supplied, uncompressed_size)!
+    if bytes.len(out) != uncompressed_size
+        return Err(PqDecompressedSizeWrong(uncompressed_size, bytes.len(out), pqfault.no_where()))
+    dst.put_bytes(out)
+    Ok(uncompressed_size)
+
+// The caller's decompressor for a codec, run on the payload.
+fn supplied_run(src: Bytes, payload: arrowbuf.ArrowBuffer, codec: PqCodec,
+                supplied: [PqDecompressor], uncompressed_size: Int) -> Result<Bytes, PqFault>
+    for d in supplied
+        if d.codec == codec
+            let want = d.sized_by(src, payload.start, payload.len)
+            if want < 0
+                return Err(PqCodecFailed(pqmeta.codec_name(codec), "the supplied decompressor refused the payload",
+                                         pqfault.no_where()))
+            if want != uncompressed_size
+                return Err(PqDecompressedSizeWrong(uncompressed_size, want, pqfault.no_where()))
+            return Ok(d.run(src, payload.start, payload.len))
+    Err(PqCodecUnavailable(pqmeta.codec_name(codec), pqfault.no_where()))
+
+fn zstd_block(input: Bytes, cfg: PqCodecConfig) -> Result<Bytes, PqFault>
+    match zstdenc.level(cfg.zstd_level)
+        Err(f)    => Err(PqCodecFailed("ZSTD", f.message(), pqfault.no_where()))
+        Ok(level) =>
+            match zstdenc.compress(input, level)
+                Ok(b)  => Ok(bytes.clone(b))
+                Err(f) => Err(PqCodecFailed("ZSTD", f.message(), pqfault.no_where()))
+
+fn lz4_block(input: Bytes) -> Result<Bytes, PqFault>
+    match lz4block.table(14)
+        Err(f)    => Err(PqCodecFailed("LZ4_RAW", f.message(), pqfault.no_where()))
+        Ok(table) =>
+            match lz4block.compress(input, table)
+                Ok(r)  => Ok(bytes.clone(r.data))
+                Err(f) => Err(PqCodecFailed("LZ4_RAW", f.message(), pqfault.no_where()))

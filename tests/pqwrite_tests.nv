@@ -90,7 +90,7 @@ fn nothing_claimed() -> PqStats
               has_max: false, min_value_span: arrowbuf.buffer(0, 0),
               max_value_span: arrowbuf.buffer(0, 0), has_min_value: false, has_max_value: false,
               null_count: 0, has_null_count: false, distinct_count: 0,
-              has_distinct_count: false, is_max_value_exact: false, is_min_value_exact: false }
+              has_distinct_count: false, is_max_value_exact: false, is_min_value_exact: false, body: bytes.zeros(0) }
 
 // A closed chunk of the `qty` column.
 fn qty_chunk() -> PqColumnChunk

@@ -1,8 +1,6 @@
 // pqmeta.nv — the footer: file metadata, row groups, column chunks and
 // the statistics a producer claims.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // THE FOOTER IS THE FILE'S INDEX, AND IT IS AT THE END.  A Parquet file
 // is `PAR1 <data> <footer> <int32 footer length> PAR1`, so opening one
 // is: read the last eight bytes, learn the footer's length, read the
@@ -42,9 +40,13 @@
 // from the two page offsets and ignores it, which is what every
 // implementation that reads real files does.
 
+use std.bytes
+use std.list
+use std.str
 use arrowbuf
 use pqencode
 use pqfault
+use pqthrift
 use pqtype
 
 // What a column chunk's pages are compressed with.
@@ -86,6 +88,10 @@ pub struct PqStats
     // rows that are in the file.
     is_max_value_exact: Bool
     is_min_value_exact: Bool
+    // The bytes the four spans above index.  A decoded footer's bounds are
+    // copied here, so a `PqStats` outlives the footer it was read from, and
+    // so does one a writer computed.
+    body: Bytes
 
 // One page's entry in a column chunk's page index.
 //
@@ -163,7 +169,7 @@ pub struct PqFileMeta
 
 // The four bytes at both ends of a Parquet file — `PAR1`.
 pub fn magic() -> Bytes
-    todo("parquet-nv.pqmeta.magic")
+    bytes.from_str("PAR1")
 
 // How many bytes a reader must have from the end of the file before it
 // can find the footer — the four-byte length plus the four-byte magic.
@@ -175,7 +181,7 @@ pub fn magic() -> Bytes
 //     println("${pqmeta.tail_bytes()}")
 // ```
 pub fn tail_bytes() -> Int
-    todo("parquet-nv.pqmeta.tail_bytes")
+    8
 
 // Where the footer starts, given the last `tail_bytes()` of a file of
 // `file_len` bytes.
@@ -184,11 +190,27 @@ pub fn tail_bytes() -> Int
 // caller can do before it has the footer — which is what lets a host
 // issue exactly two reads to open a file over a network.
 pub fn footer_position(tail: Bytes, file_len: Int) -> Result<(Int, Int), PqFault>
-    todo("parquet-nv.pqmeta.footer_position")
+    if file_len < 12
+        return Err(pqfault.too_short(file_len))
+    let n = bytes.len(tail)
+    if n < 8
+        return Err(PqRangeShort(8, n, pqfault.in_footer(file_len - 8)))
+    if bytes.to_str(bytes.slice(tail, n - 4, n)) != "PAR1"
+        return Err(PqBadMagic(false, pqfault.in_footer(file_len - 4)))
+    var len = 0
+    for k in 0..4
+        len = len | ((bytes.byte_at(tail, n - 8 + k) ?? 0) << (8 * k))
+    if len < 1 or len > file_len - 12
+        return Err(PqFooterOutOfRange(len, file_len, pqfault.in_footer(file_len - 8)))
+    Ok((file_len - 8 - len, len))
 
 // The footer, decoded from the bytes at `at`.
 pub fn read_footer(src: Bytes, at: Int, len: Int) -> Result<PqFileMeta, PqFault>
-    todo("parquet-nv.pqmeta.read_footer")
+    if at < 0 or len < 0 or at + len > bytes.len(src)
+        return Err(PqRangeShort(at + len, bytes.len(src), pqfault.in_footer(at)))
+    let c = pqthrift.cursor(at)
+    let (_, m) = read_file_meta(src, c)!
+    Ok(m)
 
 // Where a column chunk actually starts.
 //
@@ -197,34 +219,53 @@ pub fn read_footer(src: Bytes, at: Int, len: Int) -> Result<PqFileMeta, PqFault>
 // wrongly for years.  Every implementation that reads real files
 // computes it this way; this one says so out loud.
 pub fn chunk_start(c: PqColumnChunk) -> Int
-    todo("parquet-nv.pqmeta.chunk_start")
+    if c.dictionary_page_offset >= 0 and c.dictionary_page_offset < c.data_page_offset
+        return c.dictionary_page_offset
+    c.data_page_offset
 
 // The byte range a whole column chunk occupies.
 pub fn chunk_range(c: PqColumnChunk) -> arrowbuf.ArrowBuffer
-    todo("parquet-nv.pqmeta.chunk_range")
+    arrowbuf.buffer(chunk_start(c), c.total_compressed_size)
 
 // Where a row group starts — the first of its chunks, computed the same
 // way.
 pub fn row_group_start(g: PqRowGroup) -> Int
-    todo("parquet-nv.pqmeta.row_group_start")
+    var first = 0 - 1
+    for c in g.columns
+        let s = chunk_start(c)
+        if first < 0 or s < first
+            first = s
+    first
 
 // The chunk for a column path within a row group.
 pub fn chunk_of(g: PqRowGroup, path: Str) -> Result<PqColumnChunk, PqFault>
-    todo("parquet-nv.pqmeta.chunk_of")
+    for c in g.columns
+        if c.path == path
+            return Ok(c)
+    Err(PqNoSuchColumn(path, pqfault.no_where()))
 
 // The row group at an index.
 pub fn row_group(m: PqFileMeta, i: Int) -> Result<PqRowGroup, PqFault>
-    todo("parquet-nv.pqmeta.row_group")
+    if i < 0 or i >= list.len(m.row_groups)
+        return Err(PqNoSuchRowGroup(i, list.len(m.row_groups), pqfault.no_where()))
+    Ok(m.row_groups[i])
 
 // The value of a custom metadata key, and whether it was there.
 pub fn metadata_value(m: PqFileMeta, key: Str) -> (Str, Bool)
-    todo("parquet-nv.pqmeta.metadata_value")
+    for kv in m.key_value_metadata
+        if kv.key == key
+            return (kv.value, kv.has_value)
+    ("", false)
 
 // ── Statistics, read sceptically ────────────────────────────────────
 
 // Statistics with nothing claimed.
 pub fn no_stats() -> PqStats
-    todo("parquet-nv.pqmeta.no_stats")
+    PqStats { min_span: arrowbuf.no_buffer(), max_span: arrowbuf.no_buffer(), has_min: false,
+              has_max: false, min_value_span: arrowbuf.no_buffer(), max_value_span: arrowbuf.no_buffer(),
+              has_min_value: false, has_max_value: false, null_count: 0, has_null_count: false,
+              distinct_count: 0, has_distinct_count: false, is_max_value_exact: false,
+              is_min_value_exact: false, body: bytes.zeros(0) }
 
 // Whether a chunk's statistics can be relied on for this physical type.
 //
@@ -234,7 +275,12 @@ pub fn no_stats() -> PqStats
 // versions known to have written bounds a different way — which is what
 // `created_by` is carried for.
 pub fn stats_are_trustworthy(s: PqStats, physical: PqPhysical, created_by: Str) -> Bool
-    todo("parquet-nv.pqmeta.stats_are_trustworthy")
+    let wide = is_binary(physical)
+    if wide and not (s.has_min_value or s.has_max_value) and (s.has_min or s.has_max)
+        return false
+    if wide and old_binary_writer(created_by)
+        return false
+    true
 
 // Whether a chunk MAY contain a value, comparing against its bounds.
 //
@@ -244,12 +290,32 @@ pub fn stats_are_trustworthy(s: PqStats, physical: PqPhysical, created_by: Str) 
 // untrustworthy, which is the only safe default — a predicate push-down
 // that answered false on missing statistics silently drops rows.
 pub fn may_contain(s: PqStats, physical: PqPhysical, value: Bytes, created_by: Str) -> Bool
-    todo("parquet-nv.pqmeta.may_contain")
+    if not stats_are_trustworthy(s, physical, created_by)
+        return true
+    may_overlap(s, physical, value, value, created_by)
 
 // Whether a chunk may contain a value in a range.
 pub fn may_overlap(s: PqStats, physical: PqPhysical, low: Bytes, high: Bytes,
                    created_by: Str) -> Bool
-    todo("parquet-nv.pqmeta.may_overlap")
+    if not stats_are_trustworthy(s, physical, created_by)
+        return true
+    let (lo, hi, unsigned) = bounds_of(s)
+    let has_lo = if unsigned then s.has_min_value else s.has_min
+    let has_hi = if unsigned then s.has_max_value else s.has_max
+    if has_hi
+        // The chunk's largest value is below the range's low end.
+        let c = compare(physical, bytes.slice(s.body, hi.start, hi.start + hi.len), low)
+        if c < 0 - 1
+            return true
+        if c < 0
+            return false
+    if has_lo
+        let c = compare(physical, bytes.slice(s.body, lo.start, lo.start + lo.len), high)
+        if c < 0 - 1
+            return true
+        if c > 0
+            return false
+    true
 
 // Whether every value in the chunk is null, from the null count and the
 // value count.
@@ -258,7 +324,7 @@ pub fn may_overlap(s: PqStats, physical: PqPhysical, low: Bytes, high: Bytes,
 // present, because a null count equal to the value count cannot be a
 // truncation or an ordering mistake.
 pub fn is_all_null(s: PqStats, num_values: Int) -> Bool
-    todo("parquet-nv.pqmeta.is_all_null")
+    s.has_null_count and num_values > 0 and s.null_count == num_values
 
 // The bounds a caller should read, given which pair is present.
 //
@@ -267,31 +333,131 @@ pub fn is_all_null(s: PqStats, num_values: Int) -> Bool
 // caller then makes differs, and a caller that did not know which it
 // got would make the wrong one.
 pub fn bounds_of(s: PqStats) -> (arrowbuf.ArrowBuffer, arrowbuf.ArrowBuffer, Bool)
-    todo("parquet-nv.pqmeta.bounds_of")
+    if s.has_min_value or s.has_max_value
+        return (s.min_value_span, s.max_value_span, true)
+    (s.min_span, s.max_span, false)
 
 // Every way statistics contradict themselves or their chunk.
 pub fn check_stats(s: PqStats, physical: PqPhysical, num_values: Int, path: Str) -> [PqFault]
-    todo("parquet-nv.pqmeta.check_stats")
+    var out: [PqFault] = []
+    if s.has_null_count and (s.null_count < 0 or s.null_count > num_values)
+        list.push(out, PqBadStatistics(path, pqfault.no_where()))
+    if s.has_distinct_count and s.distinct_count < 0
+        list.push(out, PqBadStatistics(path, pqfault.no_where()))
+    let (lo, hi, unsigned) = bounds_of(s)
+    let both = if unsigned then s.has_min_value and s.has_max_value else s.has_min and s.has_max
+    if both
+        let c = compare(physical, bytes.slice(s.body, lo.start, lo.start + lo.len),
+                        bytes.slice(s.body, hi.start, hi.start + hi.len))
+        if c > 0
+            list.push(out, PqBadStatistics(path, pqfault.no_where()))
+    out
 
 // Every way a footer contradicts itself — a row group whose chunk count
 // is not the schema's leaf count, a chunk whose path is not a column, a
 // row count that is not the sum of the row groups'.
 pub fn check_footer(m: PqFileMeta) -> [PqFault]
-    todo("parquet-nv.pqmeta.check_footer")
+    var out: [PqFault] = []
+    for f in pqtype.check_schema(m.schema)
+        list.push(out, f)
+    var rows = 0
+    for gi in 0..list.len(m.row_groups)
+        let g = m.row_groups[gi]
+        rows = rows + g.num_rows
+        if list.len(g.columns) != list.len(m.schema.columns)
+            list.push(out, PqSchemaColumnMismatch(list.len(m.schema.columns), list.len(g.columns),
+                                                  pqfault.in_chunk(gi, "", 0 - 1)))
+        for c in g.columns
+            let i = pqtype.column_index(m.schema, c.path)
+            if i < 0
+                list.push(out, PqNoSuchColumn(c.path, pqfault.in_chunk(gi, c.path, 0 - 1)))
+            else
+                if has_stats_of(c)
+                    for f in check_stats(c.stats, c.physical, c.num_values, c.path)
+                        list.push(out, pqfault.in_column(f, gi, c.path))
+    if rows != m.num_rows
+        list.push(out, PqValueCountWrong(rows, m.num_rows, pqfault.in_footer(0 - 1)))
+    out
 
 // Whether a footer passes every check.
 pub fn footer_ok(m: PqFileMeta) -> Bool
-    todo("parquet-nv.pqmeta.footer_ok")
+    list.len(check_footer(m)) == 0
 
 // ── The page index, when a caller has read it ───────────────────────
 
 // A column chunk's page locations, decoded from the offset index.
 pub fn read_offset_index(src: Bytes, at: Int, len: Int) -> Result<[PqPageLocation], PqFault>
-    todo("parquet-nv.pqmeta.read_offset_index")
+    let c = pqthrift.cursor(at)
+    var cur = c
+    var out: [PqPageLocation] = []
+    loop
+        let (after, f) = pqthrift.read_field(src, cur)!
+        cur = after
+        match f.kind
+            PqThriftStop => return Ok(out)
+            _            => 0
+        if f.id == 1
+            let (a2, h) = pqthrift.read_list_header(src, cur)!
+            cur = a2
+            for _ in 0..h.count
+                let (a3, loc) = read_location(src, cur)!
+                cur = a3
+                list.push(out, loc)
+        else
+            cur = pqthrift.skip_field(src, cur, f.kind)!
 
 // A column chunk's per-page statistics, decoded from the column index.
 pub fn read_column_index(src: Bytes, at: Int, len: Int) -> Result<[PqStats], PqFault>
-    todo("parquet-nv.pqmeta.read_column_index")
+    let c = pqthrift.cursor(at)
+    var cur = c
+    var nulls: [Bool] = []
+    var mins: [arrowbuf.ArrowBuffer] = []
+    var maxs: [arrowbuf.ArrowBuffer] = []
+    var counts: [Int] = []
+    loop
+        let (after, f) = pqthrift.read_field(src, cur)!
+        cur = after
+        match f.kind
+            PqThriftStop => break
+            _            => 0
+        if f.id == 1
+            let (a2, h) = pqthrift.read_list_header(src, cur)!
+            cur = a2
+            for _ in 0..h.count
+                let (a3, b) = pqthrift.read_list_bool(src, cur)!
+                cur = a3
+                list.push(nulls, b)
+        else
+            if f.id == 2 or f.id == 3
+                let (a2, h) = pqthrift.read_list_header(src, cur)!
+                cur = a2
+                for _ in 0..h.count
+                    let (a3, sp) = pqthrift.read_binary_span(src, cur)!
+                    cur = a3
+                    if f.id == 2
+                        list.push(mins, sp)
+                    else
+                        list.push(maxs, sp)
+            else
+                if f.id == 5
+                    let (a2, h) = pqthrift.read_list_header(src, cur)!
+                    cur = a2
+                    for _ in 0..h.count
+                        let (a3, v) = pqthrift.read_i64(src, cur)!
+                        cur = a3
+                        list.push(counts, v)
+                else
+                    cur = pqthrift.skip_field(src, cur, f.kind)!
+    var out: [PqStats] = []
+    for i in 0..list.len(nulls)
+        var st = no_stats()
+        if i < list.len(counts)
+            st = with_nulls(st, counts[i])
+        if not nulls[i] and i < list.len(mins) and i < list.len(maxs)
+            st = with_bounds(st, bytes.slice(src, mins[i].start, mins[i].start + mins[i].len),
+                             bytes.slice(src, maxs[i].start, maxs[i].start + maxs[i].len))
+        list.push(out, st)
+    Ok(out)
 
 // The pages of a chunk that a predicate cannot rule out.
 //
@@ -300,12 +466,1100 @@ pub fn read_column_index(src: Bytes, at: Int, len: Int) -> Result<[PqStats], PqF
 // every page when there is no index, which is the safe default again.
 pub fn pages_that_may_contain(locations: [PqPageLocation], stats: [PqStats], physical: PqPhysical,
                               value: Bytes, created_by: Str) -> [Int]
-    todo("parquet-nv.pqmeta.pages_that_may_contain")
+    var out: [Int] = []
+    for i in 0..list.len(locations)
+        if i >= list.len(stats) or may_contain(stats[i], physical, value, created_by)
+            list.push(out, i)
+    out
 
 // The codec's name as the footer spells it.
 pub fn codec_name(c: PqCodec) -> Str
-    todo("parquet-nv.pqmeta.codec_name")
+    match c
+        PqUncompressed => "UNCOMPRESSED"
+        PqSnappy       => "SNAPPY"
+        PqGzip         => "GZIP"
+        PqLzo          => "LZO"
+        PqBrotli       => "BROTLI"
+        PqLz4          => "LZ4"
+        PqZstd         => "ZSTD"
+        PqLz4Raw       => "LZ4_RAW"
 
 // The codec a footer's code names.
 pub fn codec_of_code(code: Int) -> Result<PqCodec, PqFault>
-    todo("parquet-nv.pqmeta.codec_of_code")
+    match code
+        0 => Ok(PqUncompressed)
+        1 => Ok(PqSnappy)
+        2 => Ok(PqGzip)
+        3 => Ok(PqLzo)
+        4 => Ok(PqBrotli)
+        5 => Ok(PqLz4)
+        6 => Ok(PqZstd)
+        7 => Ok(PqLz4Raw)
+        _ => Err(PqCodecFailed("code ${code}", "not a compression codec", pqfault.no_where()))
+
+
+// ── Reading the thrift structs ──────────────────────────────────────
+//
+// Each reader takes the cursor at the first field header of a struct
+// (just past the header of the field that holds it, or at the start of
+// the footer) and answers the cursor after the struct's stop byte.  A
+// field it does not know is stepped over by its wire type, which is how
+// a footer from a newer writer still reads.
+
+fn read_file_meta(src: Bytes, c0: PqThriftCursor) -> Result<(PqThriftCursor, PqFileMeta), PqFault>
+    var cur = pqthrift.enter_struct(c0)
+    var version = 0
+    var elements: [PqSchemaElement] = []
+    var counts: [Int] = []
+    var num_rows = 0
+    var groups: [PqRowGroup] = []
+    var kvs: [PqKeyValue] = []
+    var created_by = ""
+    loop
+        let (after, f) = pqthrift.read_field(src, cur)!
+        cur = after
+        match f.kind
+            PqThriftStop => break
+            _            => 0
+        match f.id
+            1 =>
+                let (c2, v) = pqthrift.read_i32(src, cur)!
+                cur = c2
+                version = v
+            2 =>
+                let (c2, h) = pqthrift.read_list_header(src, cur)!
+                cur = c2
+                for _ in 0..h.count
+                    let (c3, e, n) = read_schema_element(src, cur)!
+                    cur = c3
+                    list.push(elements, e)
+                    list.push(counts, n)
+            3 =>
+                let (c2, v) = pqthrift.read_i64(src, cur)!
+                cur = c2
+                num_rows = v
+            4 =>
+                let (c2, h) = pqthrift.read_list_header(src, cur)!
+                cur = c2
+                for _ in 0..h.count
+                    let (c3, g) = read_row_group(src, cur)!
+                    cur = c3
+                    list.push(groups, g)
+            5 =>
+                let (c2, h) = pqthrift.read_list_header(src, cur)!
+                cur = c2
+                for _ in 0..h.count
+                    let (c3, kv) = read_key_value(src, cur)!
+                    cur = c3
+                    list.push(kvs, kv)
+            6 =>
+                let (c2, v) = pqthrift.read_str(src, cur)!
+                cur = c2
+                created_by = v
+            _ => cur = pqthrift.skip_field(src, cur, f.kind)!
+    if list.len(elements) == 0
+        return Err(PqThriftMissingField("FileMetaData", 2, pqfault.in_footer(cur.at)))
+    if version < 1 or version > 2
+        return Err(PqVersionUnsupported(version, pqfault.in_footer(0 - 1)))
+    let schema = pqtype.schema_of_flat(elements, counts)!
+    let done = pqthrift.leave_struct(cur)!
+    Ok((done, PqFileMeta { version: version, schema: schema, num_rows: num_rows, row_groups: groups,
+                           key_value_metadata: kvs, created_by: created_by }))
+
+fn read_schema_element(src: Bytes, c0: PqThriftCursor) -> Result<(PqThriftCursor, PqSchemaElement, Int), PqFault>
+    var cur = pqthrift.enter_struct(c0)
+    var physical_code = 0 - 1
+    var type_length = 0
+    var repetition = PqRequired
+    var name = ""
+    var children = 0
+    var converted = PqConvNone
+    var scale = 0 - 1
+    var precision = 0 - 1
+    var field_id = 0 - 1
+    var logical = PqLogNone
+    loop
+        let (after, f) = pqthrift.read_field(src, cur)!
+        cur = after
+        match f.kind
+            PqThriftStop => break
+            _            => 0
+        match f.id
+            1 =>
+                let (c2, v) = pqthrift.read_i32(src, cur)!
+                cur = c2
+                physical_code = v
+            2 =>
+                let (c2, v) = pqthrift.read_i32(src, cur)!
+                cur = c2
+                type_length = v
+            3 =>
+                let (c2, v) = pqthrift.read_i32(src, cur)!
+                cur = c2
+                repetition = repetition_of(v)
+            4 =>
+                let (c2, v) = pqthrift.read_str(src, cur)!
+                cur = c2
+                name = v
+            5 =>
+                let (c2, v) = pqthrift.read_i32(src, cur)!
+                cur = c2
+                children = v
+            6 =>
+                let (c2, v) = pqthrift.read_i32(src, cur)!
+                cur = c2
+                converted = converted_of_code(v)
+            7 =>
+                let (c2, v) = pqthrift.read_i32(src, cur)!
+                cur = c2
+                scale = v
+            8 =>
+                let (c2, v) = pqthrift.read_i32(src, cur)!
+                cur = c2
+                precision = v
+            9 =>
+                let (c2, v) = pqthrift.read_i32(src, cur)!
+                cur = c2
+                field_id = v
+            10 =>
+                let (c2, l) = read_logical(src, cur)!
+                cur = c2
+                logical = l
+            _ => cur = pqthrift.skip_field(src, cur, f.kind)!
+    let physical = physical_of_code(physical_code)!
+    match logical
+        PqLogNone =>
+            if converted == PqConvDecimal and precision > 0
+                logical = PqLogDecimal(precision, if scale < 0 then 0 else scale)
+        _ => 0
+    let done = pqthrift.leave_struct(cur)!
+    Ok((done, PqSchemaElement { name: name, repetition: repetition, physical: physical,
+                                type_length: type_length, converted: converted, logical: logical,
+                                children: [], field_id: field_id }, children))
+
+fn physical_of_code(code: Int) -> Result<PqPhysical, PqFault>
+    if code < 0
+        return Ok(PqInt32)
+    match code
+        0 => Ok(PqBoolean)
+        1 => Ok(PqInt32)
+        2 => Ok(PqInt64)
+        3 => Ok(PqInt96)
+        4 => Ok(PqFloat)
+        5 => Ok(PqDouble)
+        6 => Ok(PqByteArray)
+        7 => Ok(PqFixedLenByteArray)
+        _ => Err(PqUnknownPhysicalType(code, pqfault.in_footer(0 - 1)))
+
+fn physical_code(p: PqPhysical) -> Int
+    match p
+        PqBoolean           => 0
+        PqInt32             => 1
+        PqInt64             => 2
+        PqInt96             => 3
+        PqFloat             => 4
+        PqDouble            => 5
+        PqByteArray         => 6
+        PqFixedLenByteArray => 7
+
+fn repetition_of(code: Int) -> PqRepetition
+    match code
+        1 => PqOptional
+        2 => PqRepeated
+        _ => PqRequired
+
+fn repetition_code(r: PqRepetition) -> Int
+    match r
+        PqRequired => 0
+        PqOptional => 1
+        PqRepeated => 2
+
+fn converted_of_code(code: Int) -> PqConverted
+    match code
+        0  => PqConvUtf8
+        1  => PqConvMap
+        2  => PqConvMapKeyValue
+        3  => PqConvList
+        4  => PqConvEnum
+        5  => PqConvDecimal
+        6  => PqConvDate
+        7  => PqConvTimeMillis
+        8  => PqConvTimeMicros
+        9  => PqConvTimestampMillis
+        10 => PqConvTimestampMicros
+        11 => PqConvUint8
+        12 => PqConvUint16
+        13 => PqConvUint32
+        14 => PqConvUint64
+        15 => PqConvInt8
+        16 => PqConvInt16
+        17 => PqConvInt32
+        18 => PqConvInt64
+        19 => PqConvJson
+        20 => PqConvBson
+        21 => PqConvInterval
+        _  => PqConvNone
+
+fn converted_code(c: PqConverted) -> Int
+    match c
+        PqConvNone            => 0 - 1
+        PqConvUtf8            => 0
+        PqConvMap             => 1
+        PqConvMapKeyValue     => 2
+        PqConvList            => 3
+        PqConvEnum            => 4
+        PqConvDecimal         => 5
+        PqConvDate            => 6
+        PqConvTimeMillis      => 7
+        PqConvTimeMicros      => 8
+        PqConvTimestampMillis => 9
+        PqConvTimestampMicros => 10
+        PqConvUint8           => 11
+        PqConvUint16          => 12
+        PqConvUint32          => 13
+        PqConvUint64          => 14
+        PqConvInt8            => 15
+        PqConvInt16           => 16
+        PqConvInt32           => 17
+        PqConvInt64           => 18
+        PqConvJson            => 19
+        PqConvBson            => 20
+        PqConvInterval        => 21
+
+// The `LogicalType` union: one member is set, and the member's number
+// says which annotation it is.
+fn read_logical(src: Bytes, c0: PqThriftCursor) -> Result<(PqThriftCursor, PqLogical), PqFault>
+    var cur = pqthrift.enter_struct(c0)
+    var logical = PqLogNone
+    loop
+        let (after, f) = pqthrift.read_field(src, cur)!
+        cur = after
+        match f.kind
+            PqThriftStop => break
+            _            => 0
+        match f.id
+            1 =>
+                cur = pqthrift.skip_field(src, cur, f.kind)!
+                logical = PqLogString
+            2 =>
+                cur = pqthrift.skip_field(src, cur, f.kind)!
+                logical = PqLogMap
+            3 =>
+                cur = pqthrift.skip_field(src, cur, f.kind)!
+                logical = PqLogList
+            4 =>
+                cur = pqthrift.skip_field(src, cur, f.kind)!
+                logical = PqLogEnum
+            5 =>
+                let (c2, scale, precision) = read_decimal(src, cur)!
+                cur = c2
+                logical = PqLogDecimal(precision, scale)
+            6 =>
+                cur = pqthrift.skip_field(src, cur, f.kind)!
+                logical = PqLogDate
+            7 =>
+                let (c2, utc, unit) = read_time_like(src, cur)!
+                cur = c2
+                logical = PqLogTime(utc, unit)
+            8 =>
+                let (c2, utc, unit) = read_time_like(src, cur)!
+                cur = c2
+                logical = PqLogTimestamp(utc, unit)
+            10 =>
+                let (c2, bits, signed) = read_integer(src, cur)!
+                cur = c2
+                logical = PqLogInteger(bits, signed)
+            11 =>
+                cur = pqthrift.skip_field(src, cur, f.kind)!
+                logical = PqLogUnknown("UNKNOWN")
+            12 =>
+                cur = pqthrift.skip_field(src, cur, f.kind)!
+                logical = PqLogJson
+            13 =>
+                cur = pqthrift.skip_field(src, cur, f.kind)!
+                logical = PqLogBson
+            14 =>
+                cur = pqthrift.skip_field(src, cur, f.kind)!
+                logical = PqLogUuid
+            15 =>
+                cur = pqthrift.skip_field(src, cur, f.kind)!
+                logical = PqLogFloat16
+            _ =>
+                cur = pqthrift.skip_field(src, cur, f.kind)!
+                logical = PqLogUnknown("LOGICAL_TYPE_${f.id}")
+    let done = pqthrift.leave_struct(cur)!
+    Ok((done, logical))
+
+fn read_decimal(src: Bytes, c0: PqThriftCursor) -> Result<(PqThriftCursor, Int, Int), PqFault>
+    var cur = pqthrift.enter_struct(c0)
+    var scale = 0
+    var precision = 0
+    loop
+        let (after, f) = pqthrift.read_field(src, cur)!
+        cur = after
+        match f.kind
+            PqThriftStop => break
+            _            => 0
+        match f.id
+            1 =>
+                let (c2, v) = pqthrift.read_i32(src, cur)!
+                cur = c2
+                scale = v
+            2 =>
+                let (c2, v) = pqthrift.read_i32(src, cur)!
+                cur = c2
+                precision = v
+            _ => cur = pqthrift.skip_field(src, cur, f.kind)!
+    let done = pqthrift.leave_struct(cur)!
+    Ok((done, scale, precision))
+
+// `TimeType` and `TimestampType` share a shape: whether the values are
+// instants, and a union naming the unit.
+fn read_time_like(src: Bytes, c0: PqThriftCursor) -> Result<(PqThriftCursor, Bool, PqTimeUnit), PqFault>
+    var cur = pqthrift.enter_struct(c0)
+    var utc = false
+    var unit = PqMillis
+    loop
+        let (after, f) = pqthrift.read_field(src, cur)!
+        cur = after
+        match f.kind
+            PqThriftStop => break
+            _            => 0
+        match f.id
+            1 => utc = pqthrift.read_bool(f)
+            2 =>
+                var inner = pqthrift.enter_struct(cur)
+                loop
+                    let (a2, g) = pqthrift.read_field(src, inner)!
+                    inner = a2
+                    match g.kind
+                        PqThriftStop => break
+                        _            => 0
+                    match g.id
+                        2 => unit = PqMicros
+                        3 => unit = PqNanos
+                        _ => unit = PqMillis
+                    inner = pqthrift.skip_field(src, inner, g.kind)!
+                cur = pqthrift.leave_struct(inner)!
+            _ => cur = pqthrift.skip_field(src, cur, f.kind)!
+    let done = pqthrift.leave_struct(cur)!
+    Ok((done, utc, unit))
+
+fn read_integer(src: Bytes, c0: PqThriftCursor) -> Result<(PqThriftCursor, Int, Bool), PqFault>
+    var cur = pqthrift.enter_struct(c0)
+    var bits = 0
+    var signed = true
+    loop
+        let (after, f) = pqthrift.read_field(src, cur)!
+        cur = after
+        match f.kind
+            PqThriftStop => break
+            _            => 0
+        match f.id
+            1 =>
+                // An `i8` is one raw byte, not a varint.
+                if cur.at >= bytes.len(src)
+                    return Err(PqThriftLengthPastEnd(1, 0, pqfault.in_footer(cur.at)))
+                bits = bytes.byte_at(src, cur.at) ?? 0
+                cur = pqthrift.skip_field(src, cur, PqThriftI8)!
+            2 => signed = pqthrift.read_bool(f)
+            _ => cur = pqthrift.skip_field(src, cur, f.kind)!
+    let done = pqthrift.leave_struct(cur)!
+    Ok((done, bits, signed))
+
+fn read_key_value(src: Bytes, c0: PqThriftCursor) -> Result<(PqThriftCursor, PqKeyValue), PqFault>
+    var cur = pqthrift.enter_struct(c0)
+    var key = ""
+    var value = ""
+    var has_value = false
+    loop
+        let (after, f) = pqthrift.read_field(src, cur)!
+        cur = after
+        match f.kind
+            PqThriftStop => break
+            _            => 0
+        match f.id
+            1 =>
+                let (c2, v) = pqthrift.read_str(src, cur)!
+                cur = c2
+                key = v
+            2 =>
+                let (c2, v) = pqthrift.read_str(src, cur)!
+                cur = c2
+                value = v
+                has_value = true
+            _ => cur = pqthrift.skip_field(src, cur, f.kind)!
+    let done = pqthrift.leave_struct(cur)!
+    Ok((done, PqKeyValue { key: key, value: value, has_value: has_value }))
+
+fn read_row_group(src: Bytes, c0: PqThriftCursor) -> Result<(PqThriftCursor, PqRowGroup), PqFault>
+    var cur = pqthrift.enter_struct(c0)
+    var columns: [PqColumnChunk] = []
+    var total = 0
+    var rows = 0
+    var file_offset = 0 - 1
+    var ordinal = 0 - 1
+    loop
+        let (after, f) = pqthrift.read_field(src, cur)!
+        cur = after
+        match f.kind
+            PqThriftStop => break
+            _            => 0
+        match f.id
+            1 =>
+                let (c2, h) = pqthrift.read_list_header(src, cur)!
+                cur = c2
+                for _ in 0..h.count
+                    let (c3, ch) = read_column_chunk(src, cur)!
+                    cur = c3
+                    list.push(columns, ch)
+            2 =>
+                let (c2, v) = pqthrift.read_i64(src, cur)!
+                cur = c2
+                total = v
+            3 =>
+                let (c2, v) = pqthrift.read_i64(src, cur)!
+                cur = c2
+                rows = v
+            5 =>
+                let (c2, v) = pqthrift.read_i64(src, cur)!
+                cur = c2
+                file_offset = v
+            7 =>
+                let (c2, v) = pqthrift.read_zigzag(src, cur)!
+                cur = c2
+                ordinal = v
+            _ => cur = pqthrift.skip_field(src, cur, f.kind)!
+    let done = pqthrift.leave_struct(cur)!
+    Ok((done, PqRowGroup { columns: columns, num_rows: rows, total_byte_size: total,
+                           file_offset: file_offset, ordinal: ordinal }))
+
+fn read_column_chunk(src: Bytes, c0: PqThriftCursor) -> Result<(PqThriftCursor, PqColumnChunk), PqFault>
+    var cur = pqthrift.enter_struct(c0)
+    var chunk = blank_chunk()
+    var have_meta = false
+    loop
+        let (after, f) = pqthrift.read_field(src, cur)!
+        cur = after
+        match f.kind
+            PqThriftStop => break
+            _            => 0
+        match f.id
+            3 =>
+                let (c2, m) = read_column_meta(src, cur, chunk)!
+                cur = c2
+                chunk = m
+                have_meta = true
+            4 =>
+                let (c2, v) = pqthrift.read_i64(src, cur)!
+                cur = c2
+                chunk = with_offset_index(chunk, v, chunk.offset_index_length)
+            5 =>
+                let (c2, v) = pqthrift.read_i32(src, cur)!
+                cur = c2
+                chunk = with_offset_index(chunk, chunk.offset_index_offset, v)
+            6 =>
+                let (c2, v) = pqthrift.read_i64(src, cur)!
+                cur = c2
+                chunk = with_column_index(chunk, v, chunk.column_index_length)
+            7 =>
+                let (c2, v) = pqthrift.read_i32(src, cur)!
+                cur = c2
+                chunk = with_column_index(chunk, chunk.column_index_offset, v)
+            _ => cur = pqthrift.skip_field(src, cur, f.kind)!
+    if not have_meta
+        return Err(PqThriftMissingField("ColumnChunk", 3, pqfault.in_footer(cur.at)))
+    let done = pqthrift.leave_struct(cur)!
+    Ok((done, chunk))
+
+fn blank_chunk() -> PqColumnChunk
+    PqColumnChunk { path: "", physical: PqInt32, codec: PqUncompressed, num_values: 0,
+                    total_uncompressed_size: 0, total_compressed_size: 0, data_page_offset: 0,
+                    dictionary_page_offset: 0 - 1, offset_index_offset: 0 - 1,
+                    offset_index_length: 0, column_index_offset: 0 - 1, column_index_length: 0,
+                    encodings: [], stats: no_stats(), has_stats: false }
+
+fn with_offset_index(c: PqColumnChunk, at: Int, len: Int) -> PqColumnChunk
+    PqColumnChunk { path: c.path, physical: c.physical, codec: c.codec, num_values: c.num_values,
+                    total_uncompressed_size: c.total_uncompressed_size,
+                    total_compressed_size: c.total_compressed_size,
+                    data_page_offset: c.data_page_offset,
+                    dictionary_page_offset: c.dictionary_page_offset, offset_index_offset: at,
+                    offset_index_length: len, column_index_offset: c.column_index_offset,
+                    column_index_length: c.column_index_length, encodings: c.encodings,
+                    stats: c.stats, has_stats: c.has_stats }
+
+fn with_column_index(c: PqColumnChunk, at: Int, len: Int) -> PqColumnChunk
+    PqColumnChunk { path: c.path, physical: c.physical, codec: c.codec, num_values: c.num_values,
+                    total_uncompressed_size: c.total_uncompressed_size,
+                    total_compressed_size: c.total_compressed_size,
+                    data_page_offset: c.data_page_offset,
+                    dictionary_page_offset: c.dictionary_page_offset,
+                    offset_index_offset: c.offset_index_offset,
+                    offset_index_length: c.offset_index_length, column_index_offset: at,
+                    column_index_length: len, encodings: c.encodings, stats: c.stats,
+                    has_stats: c.has_stats }
+
+// `ColumnMetaData`, laid over the chunk the enclosing `ColumnChunk` is
+// building.
+fn read_column_meta(src: Bytes, c0: PqThriftCursor, base: PqColumnChunk) -> Result<(PqThriftCursor, PqColumnChunk), PqFault>
+    var cur = pqthrift.enter_struct(c0)
+    var physical = base.physical
+    var codec = base.codec
+    var encodings: [PqEncoding] = []
+    var segments: [Str] = []
+    var num_values = 0
+    var unc = 0
+    var comp = 0
+    var data_at = 0
+    var dict_at = 0 - 1
+    var stats = no_stats()
+    var has_stats = false
+    loop
+        let (after, f) = pqthrift.read_field(src, cur)!
+        cur = after
+        match f.kind
+            PqThriftStop => break
+            _            => 0
+        match f.id
+            1 =>
+                let (c2, v) = pqthrift.read_i32(src, cur)!
+                cur = c2
+                physical = physical_of_code(v)!
+            2 =>
+                let (c2, h) = pqthrift.read_list_header(src, cur)!
+                cur = c2
+                for _ in 0..h.count
+                    let (c3, v) = pqthrift.read_i32(src, cur)!
+                    cur = c3
+                    match pqencode.encoding_of_code(v)
+                        Ok(e)  => list.push(encodings, e)
+                        Err(_) => list.push(encodings, PqUnknownEncodingCode(v))
+            3 =>
+                let (c2, h) = pqthrift.read_list_header(src, cur)!
+                cur = c2
+                for _ in 0..h.count
+                    let (c3, s) = pqthrift.read_str(src, cur)!
+                    cur = c3
+                    list.push(segments, s)
+            4 =>
+                let (c2, v) = pqthrift.read_i32(src, cur)!
+                cur = c2
+                codec = codec_of_code(v)!
+            5 =>
+                let (c2, v) = pqthrift.read_i64(src, cur)!
+                cur = c2
+                num_values = v
+            6 =>
+                let (c2, v) = pqthrift.read_i64(src, cur)!
+                cur = c2
+                unc = v
+            7 =>
+                let (c2, v) = pqthrift.read_i64(src, cur)!
+                cur = c2
+                comp = v
+            9 =>
+                let (c2, v) = pqthrift.read_i64(src, cur)!
+                cur = c2
+                data_at = v
+            11 =>
+                let (c2, v) = pqthrift.read_i64(src, cur)!
+                cur = c2
+                dict_at = v
+            12 =>
+                let (c2, s) = read_stats(src, cur)!
+                cur = c2
+                stats = s
+                has_stats = true
+            _ => cur = pqthrift.skip_field(src, cur, f.kind)!
+    let done = pqthrift.leave_struct(cur)!
+    Ok((done, PqColumnChunk { path: str.join(segments, "."), physical: physical, codec: codec,
+                              num_values: num_values, total_uncompressed_size: unc,
+                              total_compressed_size: comp, data_page_offset: data_at,
+                              dictionary_page_offset: dict_at,
+                              offset_index_offset: base.offset_index_offset,
+                              offset_index_length: base.offset_index_length,
+                              column_index_offset: base.column_index_offset,
+                              column_index_length: base.column_index_length,
+                              encodings: encodings, stats: stats, has_stats: has_stats }))
+
+// `Statistics`.  The bounds are copied out of the footer into the
+// stats' own body, so a value outlives the buffer it was read from.
+pub fn read_stats(src: Bytes, c0: PqThriftCursor) -> Result<(PqThriftCursor, PqStats), PqFault>
+    var cur = pqthrift.enter_struct(c0)
+    var st = no_stats()
+    var mx = bytes.zeros(0)
+    var mn = bytes.zeros(0)
+    var mxv = bytes.zeros(0)
+    var mnv = bytes.zeros(0)
+    var has_mx = false
+    var has_mn = false
+    var has_mxv = false
+    var has_mnv = false
+    var nulls = 0
+    var has_nulls = false
+    var distinct = 0
+    var has_distinct = false
+    var max_exact = false
+    var min_exact = false
+    loop
+        let (after, f) = pqthrift.read_field(src, cur)!
+        cur = after
+        match f.kind
+            PqThriftStop => break
+            _            => 0
+        match f.id
+            1 =>
+                let (c2, sp) = pqthrift.read_binary_span(src, cur)!
+                cur = c2
+                mx = bytes.slice(src, sp.start, sp.start + sp.len)
+                has_mx = true
+            2 =>
+                let (c2, sp) = pqthrift.read_binary_span(src, cur)!
+                cur = c2
+                mn = bytes.slice(src, sp.start, sp.start + sp.len)
+                has_mn = true
+            3 =>
+                let (c2, v) = pqthrift.read_i64(src, cur)!
+                cur = c2
+                nulls = v
+                has_nulls = true
+            4 =>
+                let (c2, v) = pqthrift.read_i64(src, cur)!
+                cur = c2
+                distinct = v
+                has_distinct = true
+            5 =>
+                let (c2, sp) = pqthrift.read_binary_span(src, cur)!
+                cur = c2
+                mxv = bytes.slice(src, sp.start, sp.start + sp.len)
+                has_mxv = true
+            6 =>
+                let (c2, sp) = pqthrift.read_binary_span(src, cur)!
+                cur = c2
+                mnv = bytes.slice(src, sp.start, sp.start + sp.len)
+                has_mnv = true
+            7 => max_exact = pqthrift.read_bool(f)
+            8 => min_exact = pqthrift.read_bool(f)
+            _ => cur = pqthrift.skip_field(src, cur, f.kind)!
+    let done = pqthrift.leave_struct(cur)!
+    let body = bytes.concat([mn, mx, mnv, mxv])
+    let a = bytes.len(mn)
+    let b = a + bytes.len(mx)
+    let c = b + bytes.len(mnv)
+    Ok((done, PqStats { min_span: arrowbuf.buffer(0, a), max_span: arrowbuf.buffer(a, bytes.len(mx)),
+                        has_min: has_mn, has_max: has_mx,
+                        min_value_span: arrowbuf.buffer(b, bytes.len(mnv)),
+                        max_value_span: arrowbuf.buffer(c, bytes.len(mxv)),
+                        has_min_value: has_mnv, has_max_value: has_mxv, null_count: nulls,
+                        has_null_count: has_nulls, distinct_count: distinct,
+                        has_distinct_count: has_distinct, is_max_value_exact: max_exact,
+                        is_min_value_exact: min_exact, body: body }))
+
+fn read_location(src: Bytes, c0: PqThriftCursor) -> Result<(PqThriftCursor, PqPageLocation), PqFault>
+    var cur = pqthrift.enter_struct(c0)
+    var offset = 0
+    var size = 0
+    var first = 0
+    loop
+        let (after, f) = pqthrift.read_field(src, cur)!
+        cur = after
+        match f.kind
+            PqThriftStop => break
+            _            => 0
+        match f.id
+            1 =>
+                let (c2, v) = pqthrift.read_i64(src, cur)!
+                cur = c2
+                offset = v
+            2 =>
+                let (c2, v) = pqthrift.read_i32(src, cur)!
+                cur = c2
+                size = v
+            3 =>
+                let (c2, v) = pqthrift.read_i64(src, cur)!
+                cur = c2
+                first = v
+            _ => cur = pqthrift.skip_field(src, cur, f.kind)!
+    let done = pqthrift.leave_struct(cur)!
+    Ok((done, PqPageLocation { offset: offset, compressed_page_size: size, first_row_index: first }))
+
+fn with_nulls(s: PqStats, n: Int) -> PqStats
+    PqStats { min_span: s.min_span, max_span: s.max_span, has_min: s.has_min, has_max: s.has_max,
+              min_value_span: s.min_value_span, max_value_span: s.max_value_span,
+              has_min_value: s.has_min_value, has_max_value: s.has_max_value, null_count: n,
+              has_null_count: true, distinct_count: s.distinct_count,
+              has_distinct_count: s.has_distinct_count, is_max_value_exact: s.is_max_value_exact,
+              is_min_value_exact: s.is_min_value_exact, body: s.body }
+
+// Statistics with unsigned-ordering bounds over a body that holds
+// `low` then `high`.
+pub fn with_bounds(s: PqStats, low: Bytes, high: Bytes) -> PqStats
+    PqStats { min_span: s.min_span, max_span: s.max_span, has_min: s.has_min, has_max: s.has_max,
+              min_value_span: arrowbuf.buffer(0, bytes.len(low)),
+              max_value_span: arrowbuf.buffer(bytes.len(low), bytes.len(high)),
+              has_min_value: true, has_max_value: true, null_count: s.null_count,
+              has_null_count: s.has_null_count, distinct_count: s.distinct_count,
+              has_distinct_count: s.has_distinct_count, is_max_value_exact: true,
+              is_min_value_exact: true, body: bytes.concat([low, high]) }
+
+fn has_stats_of(c: PqColumnChunk) -> Bool
+    c.has_stats
+
+// ── Comparing bounds ────────────────────────────────────────────────
+
+fn is_binary(p: PqPhysical) -> Bool
+    match p
+        PqByteArray         => true
+        PqFixedLenByteArray => true
+        _                   => false
+
+// Whether the producer is one of the `parquet-mr` versions that
+// compared binary bounds as signed bytes (PARQUET-251, fixed in 1.8.2).
+fn old_binary_writer(created_by: Str) -> Bool
+    if not str.starts_with(created_by, "parquet-mr version ")
+        return false
+    let rest = str.slice(created_by, 19, str.len(created_by))
+    let parts = str.split(rest, ".")
+    if list.len(parts) < 3
+        return false
+    let major = str.to_int(parts[0]) ?? 0
+    let minor = str.to_int(parts[1]) ?? 0
+    let patch_text = str.split(parts[2], " ")[0]
+    let patch = str.to_int(patch_text) ?? 0
+    if major != 1
+        return major < 1
+    if minor != 8
+        return minor < 8
+    patch < 2
+
+fn signed_le(b: Bytes) -> Int
+    let n = bytes.len(b)
+    var v = 0
+    for k in 0..n
+        v = v | ((bytes.byte_at(b, k) ?? 0) << (8 * k))
+    if n < 8 and v >= (1 << (8 * n - 1))
+        return v - (1 << (8 * n))
+    v
+
+// -1, 0 or 1; or -2 when the two cannot be ordered (a NaN, or bytes of
+// the wrong width), which every caller treats as "cannot rule out".
+fn compare(physical: PqPhysical, a: Bytes, b: Bytes) -> Int
+    match physical
+        PqInt32 =>
+            if bytes.len(a) != 4 or bytes.len(b) != 4
+                return 0 - 2
+            return order(signed_le(a), signed_le(b))
+        PqInt64 =>
+            if bytes.len(a) != 8 or bytes.len(b) != 8
+                return 0 - 2
+            return order(signed_le(a), signed_le(b))
+        PqFloat =>
+            if bytes.len(a) != 4 or bytes.len(b) != 4
+                return 0 - 2
+            return order_float(pqencode.plain_float_at(a, arrowbuf.buffer(0, 4), PqFloat, 0),
+                               pqencode.plain_float_at(b, arrowbuf.buffer(0, 4), PqFloat, 0))
+        PqDouble =>
+            if bytes.len(a) != 8 or bytes.len(b) != 8
+                return 0 - 2
+            return order_float(pqencode.plain_float_at(a, arrowbuf.buffer(0, 8), PqDouble, 0),
+                               pqencode.plain_float_at(b, arrowbuf.buffer(0, 8), PqDouble, 0))
+        PqByteArray         => return lexicographic(a, b)
+        PqFixedLenByteArray => return lexicographic(a, b)
+        _                   => return 0 - 2
+
+fn order(a: Int, b: Int) -> Int
+    if a < b
+        return 0 - 1
+    if a > b
+        return 1
+    0
+
+fn order_float(x: Result<Float, PqFault>, y: Result<Float, PqFault>) -> Int
+    match x
+        Err(_) => 0 - 2
+        Ok(a)  =>
+            match y
+                Err(_) => 0 - 2
+                Ok(b)  =>
+                    if a != a or b != b
+                        return 0 - 2
+                    if a < b
+                        return 0 - 1
+                    if a > b
+                        return 1
+                    0
+
+// Unsigned bytewise order, the shorter first when one is a prefix.
+fn lexicographic(a: Bytes, b: Bytes) -> Int
+    let n = if bytes.len(a) < bytes.len(b)
+        bytes.len(a)
+    else
+        bytes.len(b)
+    for k in 0..n
+        let x = bytes.byte_at(a, k) ?? 0
+        let y = bytes.byte_at(b, k) ?? 0
+        if x != y
+            return order(x, y)
+    order(bytes.len(a), bytes.len(b))
+
+// ── Writing the footer ──────────────────────────────────────────────
+
+// The footer as thrift compact bytes, into a cursor the caller sized.
+//
+// Answers the number of bytes written, and writes nothing when the
+// cursor is too small.
+pub fn write_footer(m: PqFileMeta, var dst: Cursor) -> Result<Int, PqFault>
+    let want = footer_size_bound(m)
+    var scratch = bytes.cursor_le(bytes.zeros(want))
+    let n = write_file_meta(m, var scratch)!
+    let body = bytes.slice(scratch.finish(), 0, n)
+    let have = dst.remaining()
+    if n > have
+        return Err(PqWriteBufferTooSmall(n, have, pqfault.no_where()))
+    dst.put_bytes(body)
+    Ok(n)
+
+// A generous upper bound on the footer's size.
+pub fn footer_size_bound(m: PqFileMeta) -> Int
+    var n = 64 + bytes.len(bytes.from_str(m.created_by))
+    for kv in m.key_value_metadata
+        n = n + 24 + bytes.len(bytes.from_str(kv.key)) + bytes.len(bytes.from_str(kv.value))
+    let (elements, _) = pqtype.flatten_schema(m.schema)
+    for e in elements
+        n = n + 96 + bytes.len(bytes.from_str(e.name))
+    for g in m.row_groups
+        n = n + 64
+        for c in g.columns
+            n = n + 160 + 2 * bytes.len(bytes.from_str(c.path)) + 4 * list.len(c.encodings)
+                + 64 + bytes.len(c.stats.body)
+    n
+
+fn write_file_meta(m: PqFileMeta, var dst: Cursor) -> Result<Int, PqFault>
+    let (elements, counts) = pqtype.flatten_schema(m.schema)
+    var w = pqthrift.writer()
+    w = w_i32(w, 1, m.version, var dst)!
+    w = w_list(w, 2, PqThriftStruct, list.len(elements), var dst)!
+    for i in 0..list.len(elements)
+        w = w_element(pqthrift.begin_struct(w), elements[i], counts[i], i == 0, var dst)!
+    w = w_i64(w, 3, m.num_rows, var dst)!
+    w = w_list(w, 4, PqThriftStruct, list.len(m.row_groups), var dst)!
+    for g in m.row_groups
+        w = w_row_group(pqthrift.begin_struct(w), g, var dst)!
+    if list.len(m.key_value_metadata) > 0
+        w = w_list(w, 5, PqThriftStruct, list.len(m.key_value_metadata), var dst)!
+        for kv in m.key_value_metadata
+            w = w_key_value(pqthrift.begin_struct(w), kv, var dst)!
+    if m.created_by != ""
+        w = w_str(w, 6, m.created_by, var dst)!
+    pqthrift.write_stop(w, var dst)!
+    Ok(dst.pos())
+
+pub fn w_i32(w: PqThriftWriter, id: Int, v: Int, var dst: Cursor) -> Result<PqThriftWriter, PqFault>
+    let (w1, _) = pqthrift.write_field(w, id, PqThriftI32, var dst)!
+    pqthrift.write_zigzag(v, var dst)!
+    Ok(w1)
+
+fn w_i64(w: PqThriftWriter, id: Int, v: Int, var dst: Cursor) -> Result<PqThriftWriter, PqFault>
+    let (w1, _) = pqthrift.write_field(w, id, PqThriftI64, var dst)!
+    pqthrift.write_zigzag(v, var dst)!
+    Ok(w1)
+
+fn w_str(w: PqThriftWriter, id: Int, v: Str, var dst: Cursor) -> Result<PqThriftWriter, PqFault>
+    w_bin(w, id, bytes.from_str(v), var dst)
+
+fn w_bin(w: PqThriftWriter, id: Int, v: Bytes, var dst: Cursor) -> Result<PqThriftWriter, PqFault>
+    let (w1, _) = pqthrift.write_field(w, id, PqThriftBinary, var dst)!
+    pqthrift.write_binary(v, var dst)!
+    Ok(w1)
+
+pub fn w_bool(w: PqThriftWriter, id: Int, v: Bool, var dst: Cursor) -> Result<PqThriftWriter, PqFault>
+    let kind = if v
+        PqThriftBoolTrue
+    else
+        PqThriftBoolFalse
+    let (w1, _) = pqthrift.write_field(w, id, kind, var dst)!
+    Ok(w1)
+
+fn w_list(w: PqThriftWriter, id: Int, elem: PqThriftType, n: Int, var dst: Cursor) -> Result<PqThriftWriter, PqFault>
+    let (w1, _) = pqthrift.write_field(w, id, PqThriftList, var dst)!
+    pqthrift.write_list_header(elem, n, var dst)!
+    Ok(w1)
+
+// A field that holds an empty struct, as the `LogicalType` members that
+// carry nothing do.
+fn w_empty(w: PqThriftWriter, id: Int, var dst: Cursor) -> Result<PqThriftWriter, PqFault>
+    let (w1, _) = pqthrift.write_field(w, id, PqThriftStruct, var dst)!
+    let (w2, _) = pqthrift.write_stop(w1, var dst)!
+    Ok(w2)
+
+// One schema element, its struct already begun.
+fn w_element(w0: PqThriftWriter, e: PqSchemaElement, children: Int, is_root: Bool,
+             var dst: Cursor) -> Result<PqThriftWriter, PqFault>
+    var w = w0
+    if children == 0
+        w = w_i32(w, 1, physical_code(e.physical), var dst)!
+        match e.physical
+            PqFixedLenByteArray => w = w_i32(w, 2, e.type_length, var dst)!
+            _                   => w = w
+    if not is_root
+        w = w_i32(w, 3, repetition_code(e.repetition), var dst)!
+    w = w_str(w, 4, e.name, var dst)!
+    if children > 0
+        w = w_i32(w, 5, children, var dst)!
+    if e.converted != PqConvNone
+        w = w_i32(w, 6, converted_code(e.converted), var dst)!
+    match e.logical
+        PqLogDecimal(p, s) =>
+            w = w_i32(w, 7, s, var dst)!
+            w = w_i32(w, 8, p, var dst)!
+        _ => w = w
+    if e.field_id >= 0
+        w = w_i32(w, 9, e.field_id, var dst)!
+    w = w_logical(w, e.logical, var dst)!
+    let (done, _) = pqthrift.write_stop(w, var dst)!
+    Ok(done)
+
+fn unit_id(u: PqTimeUnit) -> Int
+    match u
+        PqMillis => 1
+        PqMicros => 2
+        PqNanos  => 3
+
+fn w_logical(w: PqThriftWriter, l: PqLogical, var dst: Cursor) -> Result<PqThriftWriter, PqFault>
+    match l
+        PqLogNone => return Ok(w)
+        PqLogUnknown(name) =>
+            if name != "UNKNOWN"
+                return Ok(w)
+        _ => 0
+    let (w1, _) = pqthrift.write_field(w, 10, PqThriftStruct, var dst)!
+    var x = w1
+    match l
+        PqLogString  => x = w_empty(x, 1, var dst)!
+        PqLogMap     => x = w_empty(x, 2, var dst)!
+        PqLogList    => x = w_empty(x, 3, var dst)!
+        PqLogEnum    => x = w_empty(x, 4, var dst)!
+        PqLogDecimal(p, s) =>
+            let (a, _) = pqthrift.write_field(x, 5, PqThriftStruct, var dst)!
+            let b = w_i32(a, 1, s, var dst)!
+            let c = w_i32(b, 2, p, var dst)!
+            let (d, _) = pqthrift.write_stop(c, var dst)!
+            x = d
+        PqLogDate    => x = w_empty(x, 6, var dst)!
+        PqLogTime(utc, u) => x = w_time_like(x, 7, utc, u, var dst)!
+        PqLogTimestamp(utc, u) => x = w_time_like(x, 8, utc, u, var dst)!
+        PqLogInteger(bits, signed) =>
+            let (a, _) = pqthrift.write_field(x, 10, PqThriftStruct, var dst)!
+            let (b, _) = pqthrift.write_field(a, 1, PqThriftI8, var dst)!
+            dst.put_u8(bits)
+            let c = w_bool(b, 2, signed, var dst)!
+            let (d, _) = pqthrift.write_stop(c, var dst)!
+            x = d
+        PqLogUnknown(_) => x = w_empty(x, 11, var dst)!
+        PqLogJson    => x = w_empty(x, 12, var dst)!
+        PqLogBson    => x = w_empty(x, 13, var dst)!
+        PqLogUuid    => x = w_empty(x, 14, var dst)!
+        PqLogFloat16 => x = w_empty(x, 15, var dst)!
+        PqLogNone    => x = x
+    let (done, _) = pqthrift.write_stop(x, var dst)!
+    Ok(done)
+
+fn w_time_like(w: PqThriftWriter, id: Int, utc: Bool, u: PqTimeUnit,
+               var dst: Cursor) -> Result<PqThriftWriter, PqFault>
+    let (a, _) = pqthrift.write_field(w, id, PqThriftStruct, var dst)!
+    let b = w_bool(a, 1, utc, var dst)!
+    let (c, _) = pqthrift.write_field(b, 2, PqThriftStruct, var dst)!
+    let d = w_empty(c, unit_id(u), var dst)!
+    let (e, _) = pqthrift.write_stop(d, var dst)!
+    let (f, _) = pqthrift.write_stop(e, var dst)!
+    Ok(f)
+
+fn w_key_value(w0: PqThriftWriter, kv: PqKeyValue, var dst: Cursor) -> Result<PqThriftWriter, PqFault>
+    var w = w_str(w0, 1, kv.key, var dst)!
+    if kv.has_value
+        w = w_str(w, 2, kv.value, var dst)!
+    let (done, _) = pqthrift.write_stop(w, var dst)!
+    Ok(done)
+
+fn w_row_group(w0: PqThriftWriter, g: PqRowGroup, var dst: Cursor) -> Result<PqThriftWriter, PqFault>
+    var w = w_list(w0, 1, PqThriftStruct, list.len(g.columns), var dst)!
+    for c in g.columns
+        w = w_column_chunk(pqthrift.begin_struct(w), c, var dst)!
+    w = w_i64(w, 2, g.total_byte_size, var dst)!
+    w = w_i64(w, 3, g.num_rows, var dst)!
+    if g.file_offset >= 0
+        w = w_i64(w, 5, g.file_offset, var dst)!
+    if g.ordinal >= 0
+        let (w1, _) = pqthrift.write_field(w, 7, PqThriftI16, var dst)!
+        pqthrift.write_zigzag(g.ordinal, var dst)!
+        w = w1
+    let (done, _) = pqthrift.write_stop(w, var dst)!
+    Ok(done)
+
+fn w_column_chunk(w0: PqThriftWriter, c: PqColumnChunk, var dst: Cursor) -> Result<PqThriftWriter, PqFault>
+    var w = w_i64(w0, 2, chunk_start(c) + c.total_compressed_size, var dst)!
+    let (a, _) = pqthrift.write_field(w, 3, PqThriftStruct, var dst)!
+    w = w_i32(a, 1, physical_code(c.physical), var dst)!
+    w = w_list(w, 2, PqThriftI32, list.len(c.encodings), var dst)!
+    for e in c.encodings
+        pqthrift.write_zigzag(pqencode.encoding_code(e), var dst)!
+    let segments = str.split(c.path, ".")
+    w = w_list(w, 3, PqThriftBinary, list.len(segments), var dst)!
+    for s in segments
+        pqthrift.write_binary(bytes.from_str(s), var dst)!
+    w = w_i32(w, 4, codec_code(c.codec), var dst)!
+    w = w_i64(w, 5, c.num_values, var dst)!
+    w = w_i64(w, 6, c.total_uncompressed_size, var dst)!
+    w = w_i64(w, 7, c.total_compressed_size, var dst)!
+    w = w_i64(w, 9, c.data_page_offset, var dst)!
+    if c.dictionary_page_offset >= 0
+        w = w_i64(w, 11, c.dictionary_page_offset, var dst)!
+    if c.has_stats
+        w = write_stats_field(w, 12, c.stats, var dst)!
+    let (b, _) = pqthrift.write_stop(w, var dst)!
+    w = b
+    if c.offset_index_offset >= 0
+        w = w_i64(w, 4, c.offset_index_offset, var dst)!
+        w = w_i32(w, 5, c.offset_index_length, var dst)!
+    if c.column_index_offset >= 0
+        w = w_i64(w, 6, c.column_index_offset, var dst)!
+        w = w_i32(w, 7, c.column_index_length, var dst)!
+    let (done, _) = pqthrift.write_stop(w, var dst)!
+    Ok(done)
+
+// A `Statistics` struct as field `id` of the struct being written.
+pub fn write_stats_field(w: PqThriftWriter, id: Int, s: PqStats,
+                         var dst: Cursor) -> Result<PqThriftWriter, PqFault>
+    let (a, _) = pqthrift.write_field(w, id, PqThriftStruct, var dst)!
+    var x = a
+    if s.has_max
+        x = w_bin(x, 1, bytes.slice(s.body, s.max_span.start, s.max_span.start + s.max_span.len), var dst)!
+    if s.has_min
+        x = w_bin(x, 2, bytes.slice(s.body, s.min_span.start, s.min_span.start + s.min_span.len), var dst)!
+    if s.has_null_count
+        x = w_i64(x, 3, s.null_count, var dst)!
+    if s.has_distinct_count
+        x = w_i64(x, 4, s.distinct_count, var dst)!
+    if s.has_max_value
+        x = w_bin(x, 5, bytes.slice(s.body, s.max_value_span.start, s.max_value_span.start + s.max_value_span.len), var dst)!
+    if s.has_min_value
+        x = w_bin(x, 6, bytes.slice(s.body, s.min_value_span.start, s.min_value_span.start + s.min_value_span.len), var dst)!
+    if s.has_max_value
+        x = w_bool(x, 7, s.is_max_value_exact, var dst)!
+    if s.has_min_value
+        x = w_bool(x, 8, s.is_min_value_exact, var dst)!
+    let (done, _) = pqthrift.write_stop(x, var dst)!
+    Ok(done)
+
+// The code the footer spells a codec with.
+pub fn codec_code(c: PqCodec) -> Int
+    match c
+        PqUncompressed => 0
+        PqSnappy       => 1
+        PqGzip         => 2
+        PqLzo          => 3
+        PqBrotli       => 4
+        PqLz4          => 5
+        PqZstd         => 6
+        PqLz4Raw       => 7

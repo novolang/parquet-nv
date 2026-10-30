@@ -1,6 +1,6 @@
 // pqfault.nv — why a file, a page or a write was refused, and where.
 //
-// Every body here is a `todo()`; the signatures are the design.
+// Fault values, their kinds and positions.
 //
 // A PARQUET FAULT NAMES A COLUMN PATH, NOT A BYTE.  A file is a footer,
 // a tree of row groups and a few thousand pages, and "byte 4 194 304 is
@@ -23,6 +23,10 @@
 //                  against a file that is fine.
 
 // Where in a file a fault was found.
+use std.bytes
+use std.list
+use std.str
+
 pub struct PqWhere
     // Which row group, or `-1` for a fault in the footer itself.
     row_group: Int
@@ -37,19 +41,19 @@ pub struct PqWhere
 
 // A position in the footer, where there is no column yet.
 pub fn in_footer(at: Int) -> PqWhere
-    todo("parquet-nv.pqfault.in_footer")
+    PqWhere { row_group: 0 - 1, path: "", page: 0 - 1, at: at }
 
 // A position naming a column chunk.
 pub fn in_chunk(row_group: Int, path: Str, at: Int) -> PqWhere
-    todo("parquet-nv.pqfault.in_chunk")
+    PqWhere { row_group: row_group, path: path, page: 0 - 1, at: at }
 
 // A position naming one page of one column chunk.
 pub fn in_page(row_group: Int, path: Str, page: Int, at: Int) -> PqWhere
-    todo("parquet-nv.pqfault.in_page")
+    PqWhere { row_group: row_group, path: path, page: page, at: at }
 
 // The position for a value the caller built rather than read.
 pub fn no_where() -> PqWhere
-    todo("parquet-nv.pqfault.no_where")
+    PqWhere { row_group: 0 - 1, path: "", page: 0 - 1, at: 0 - 1 }
 
 // Which of the three kinds a fault is.
 pub enum PqFaultKind
@@ -124,6 +128,10 @@ pub enum PqFault
     // have no package on the registry, LZO is abandoned.  UNAVAILABLE,
     // not corrupt: the file is fine.
     PqCodecUnavailable(name: Str, at: PqWhere)
+    // A codec that ran and refused the payload — a gzip stream with a bad
+    // checksum, a zstd frame that ends early.  `reason` is the codec
+    // package's own message.
+    PqCodecFailed(name: Str, reason: Str, at: PqWhere)
     // A codec that ran and produced fewer bytes than the page header
     // declared.
     PqDecompressedSizeWrong(want: Int, got: Int, at: PqWhere)
@@ -171,7 +179,78 @@ impl Error for PqFault
     // nobody has a dump of is not actionable, and `orders.items.price`
     // is.
     fn message(self) -> Str
-        todo("parquet-nv.pqfault.PqFault.message")
+        let what = match self
+            PqBadMagic(at_head, _) =>
+                if at_head
+                    "the file does not start with PAR1"
+                else
+                    "the file does not end with PAR1"
+            PqTooShort(len, _) =>
+                "a file of ${len} byte(s) is too short to hold a footer"
+            PqFooterOutOfRange(footer_len, file_len, _) =>
+                "a footer of ${footer_len} byte(s) does not fit a file of ${file_len}"
+            PqRangeShort(want, got, _) =>
+                "the range holds ${got} byte(s) where ${want} are needed"
+            PqRangeMismatch(want_at, got_at, _) =>
+                "the host supplied the range at ${got_at}, the reader asked for ${want_at}"
+            PqThriftBadType(code, _) =>
+                "thrift type code ${code} is not in the compact protocol"
+            PqThriftBadVarint(_) =>
+                "a varint is longer than ten bytes or runs off the end"
+            PqThriftMissingField(struct_name, field, _) =>
+                "${struct_name} has no required field ${field}"
+            PqThriftLengthPastEnd(want, have, _) =>
+                "a length of ${want} byte(s) where ${have} remain"
+            PqVersionUnsupported(version, _) =>
+                "format version ${version} is not read here"
+            PqUnknownPhysicalType(code, _) =>
+                "physical type code ${code} is not a Parquet type"
+            PqUnknownLogicalType(name, _) =>
+                "the logical type ${name} is not read here"
+            PqSchemaColumnMismatch(want, got, _) =>
+                "${got} column(s) where the schema has ${want} leaf(s)"
+            PqBadRepetition(path, _) =>
+                "the repetition of ${path} is not allowed there"
+            PqLevelOutOfRange(level, max, _) =>
+                "level ${level} is past the maximum ${max}"
+            PqFirstRepetitionNotZero(saw, _) =>
+                "the first repetition level is ${saw}, not 0"
+            PqUnknownEncoding(code, _) =>
+                "encoding code ${code} is not a Parquet encoding"
+            PqEncodingUnsupported(name, _) =>
+                "the encoding ${name} is not read here"
+            PqDictionaryMissing(_) =>
+                "a data page names a dictionary the chunk does not have"
+            PqDictionaryIndexOutOfRange(index, size, _) =>
+                "dictionary index ${index} is outside a dictionary of ${size}"
+            PqCodecUnavailable(name, _) =>
+                "the codec ${name} is not available in this build"
+            PqCodecFailed(name, reason, _) =>
+                "the codec ${name} refused the payload: ${reason}"
+            PqDecompressedSizeWrong(want, got, _) =>
+                "decompression gave ${got} byte(s) where the header says ${want}"
+            PqPageTooLarge(want, limit, _) =>
+                "a page of ${want} byte(s) is over the limit of ${limit}"
+            PqValueCountWrong(want, got, _) =>
+                "${got} value(s) where ${want} are expected"
+            PqBadTypeLength(len, _) =>
+                "a type length of ${len}"
+            PqBadDecimal(precision, scale, _) =>
+                "a decimal of precision ${precision} and scale ${scale}"
+            PqDuplicatePath(path, _) =>
+                "the column path ${path} appears twice"
+            PqBadStatistics(path, _) =>
+                "the statistics of ${path} contradict themselves"
+            PqWriteBufferTooSmall(want, have, _) =>
+                "the write needs ${want} byte(s) and the destination has ${have}"
+            PqNoSuchColumn(path, _) =>
+                "the schema has no column ${path}"
+            PqNoSuchRowGroup(index, count, _) =>
+                "row group ${index} of a file with ${count}"
+        let place = where_text(where_of(self))
+        if place == ""
+            return "parquet: ${what}"
+        "parquet: ${what} (${place})"
 
 // A file too short to hold a footer, built.
 //
@@ -179,41 +258,136 @@ impl Error for PqFault
 // Parquet file can be and still name its own footer — and the one a
 // truncated upload produces.
 pub fn too_short(len: Int) -> PqFault
-    todo("parquet-nv.pqfault.too_short")
+    PqTooShort(len, no_where())
 
 // Which of the three kinds this fault is.
 pub fn kind_of(f: PqFault) -> PqFaultKind
-    todo("parquet-nv.pqfault.kind_of")
+    match f
+        PqRangeShort(_, _, _)            => PqIncomplete
+        PqTooShort(_, _)                 => PqIncomplete
+        PqVersionUnsupported(_, _)       => PqUnavailable
+        PqUnknownLogicalType(_, _)       => PqUnavailable
+        PqEncodingUnsupported(_, _)      => PqUnavailable
+        PqCodecUnavailable(_, _)         => PqUnavailable
+        PqPageTooLarge(_, _, _)          => PqUnavailable
+        PqWriteBufferTooSmall(_, _, _)   => PqUnavailable
+        PqNoSuchColumn(_, _)             => PqUnavailable
+        PqNoSuchRowGroup(_, _, _)        => PqUnavailable
+        _                                => PqCorrupt
 
 // Whether more bytes could still make this succeed.
 pub fn is_incomplete(f: PqFault) -> Bool
-    todo("parquet-nv.pqfault.is_incomplete")
+    kind_of(f) == PqIncomplete
 
 // Whether the bytes contradict the format.
 pub fn is_corrupt(f: PqFault) -> Bool
-    todo("parquet-nv.pqfault.is_corrupt")
+    kind_of(f) == PqCorrupt
 
 // Whether the file is fine and this build cannot read it.
 //
 // The question a caller asks before it reports a bug against somebody
 // else's writer.
 pub fn is_unavailable(f: PqFault) -> Bool
-    todo("parquet-nv.pqfault.is_unavailable")
+    kind_of(f) == PqUnavailable
 
 // Where the fault was found.
 pub fn where_of(f: PqFault) -> PqWhere
-    todo("parquet-nv.pqfault.where_of")
+    match f
+        PqBadMagic(_, w) => w
+        PqTooShort(_, w) => w
+        PqFooterOutOfRange(_, _, w) => w
+        PqRangeShort(_, _, w) => w
+        PqRangeMismatch(_, _, w) => w
+        PqThriftBadType(_, w) => w
+        PqThriftBadVarint(w) => w
+        PqThriftMissingField(_, _, w) => w
+        PqThriftLengthPastEnd(_, _, w) => w
+        PqVersionUnsupported(_, w) => w
+        PqUnknownPhysicalType(_, w) => w
+        PqUnknownLogicalType(_, w) => w
+        PqSchemaColumnMismatch(_, _, w) => w
+        PqBadRepetition(_, w) => w
+        PqLevelOutOfRange(_, _, w) => w
+        PqFirstRepetitionNotZero(_, w) => w
+        PqUnknownEncoding(_, w) => w
+        PqEncodingUnsupported(_, w) => w
+        PqDictionaryMissing(w) => w
+        PqDictionaryIndexOutOfRange(_, _, w) => w
+        PqCodecUnavailable(_, w) => w
+        PqCodecFailed(_, _, w) => w
+        PqDecompressedSizeWrong(_, _, w) => w
+        PqPageTooLarge(_, _, w) => w
+        PqValueCountWrong(_, _, w) => w
+        PqBadTypeLength(_, w) => w
+        PqBadDecimal(_, _, w) => w
+        PqDuplicatePath(_, w) => w
+        PqBadStatistics(_, w) => w
+        PqWriteBufferTooSmall(_, _, w) => w
+        PqNoSuchColumn(_, w) => w
+        PqNoSuchRowGroup(_, _, w) => w
 
 // The position as one line, with the absent coordinates left out rather
 // than printed as `-1`.
 pub fn where_text(w: PqWhere) -> Str
-    todo("parquet-nv.pqfault.where_text")
+    var parts: [Str] = []
+    if w.row_group >= 0
+        list.push(parts, "row group ${w.row_group}")
+    if w.path != ""
+        list.push(parts, "column ${w.path}")
+    if w.page >= 0
+        list.push(parts, "page ${w.page}")
+    if w.at >= 0
+        list.push(parts, "byte ${w.at}")
+    str.join(parts, ", ")
 
 // The kind's name, for a log line that groups faults.
 pub fn kind_name(k: PqFaultKind) -> Str
-    todo("parquet-nv.pqfault.kind_name")
+    match k
+        PqIncomplete  => "incomplete"
+        PqCorrupt     => "corrupt"
+        PqUnavailable => "unavailable"
 
 // A fault re-pointed at a column, for a caller that caught one from a
 // page decoder that did not know which column it was decoding.
 pub fn in_column(f: PqFault, row_group: Int, path: Str) -> PqFault
-    todo("parquet-nv.pqfault.in_column")
+    let old = where_of(f)
+    with_where(f, PqWhere { row_group: row_group, path: path, page: old.page, at: old.at })
+
+// The same fault at another position.
+fn with_where(f: PqFault, w: PqWhere) -> PqFault
+    match f
+        PqBadMagic(at_head, _) => PqBadMagic(at_head, w)
+        PqTooShort(len, _) => PqTooShort(len, w)
+        PqFooterOutOfRange(footer_len, file_len, _) => PqFooterOutOfRange(footer_len, file_len, w)
+        PqRangeShort(want, got, _) => PqRangeShort(want, got, w)
+        PqRangeMismatch(want_at, got_at, _) => PqRangeMismatch(want_at, got_at, w)
+        PqThriftBadType(code, _) => PqThriftBadType(code, w)
+        PqThriftBadVarint(_) => PqThriftBadVarint(w)
+        PqThriftMissingField(struct_name, field, _) => PqThriftMissingField(struct_name, field, w)
+        PqThriftLengthPastEnd(want, have, _) => PqThriftLengthPastEnd(want, have, w)
+        PqVersionUnsupported(version, _) => PqVersionUnsupported(version, w)
+        PqUnknownPhysicalType(code, _) => PqUnknownPhysicalType(code, w)
+        PqUnknownLogicalType(name, _) => PqUnknownLogicalType(name, w)
+        PqSchemaColumnMismatch(want, got, _) => PqSchemaColumnMismatch(want, got, w)
+        PqBadRepetition(path, _) => PqBadRepetition(path, w)
+        PqLevelOutOfRange(level, max, _) => PqLevelOutOfRange(level, max, w)
+        PqFirstRepetitionNotZero(saw, _) => PqFirstRepetitionNotZero(saw, w)
+        PqUnknownEncoding(code, _) => PqUnknownEncoding(code, w)
+        PqEncodingUnsupported(name, _) => PqEncodingUnsupported(name, w)
+        PqDictionaryMissing(_) => PqDictionaryMissing(w)
+        PqDictionaryIndexOutOfRange(index, size, _) => PqDictionaryIndexOutOfRange(index, size, w)
+        PqCodecUnavailable(name, _) => PqCodecUnavailable(name, w)
+        PqCodecFailed(name, reason, _) => PqCodecFailed(name, reason, w)
+        PqDecompressedSizeWrong(want, got, _) => PqDecompressedSizeWrong(want, got, w)
+        PqPageTooLarge(want, limit, _) => PqPageTooLarge(want, limit, w)
+        PqValueCountWrong(want, got, _) => PqValueCountWrong(want, got, w)
+        PqBadTypeLength(len, _) => PqBadTypeLength(len, w)
+        PqBadDecimal(precision, scale, _) => PqBadDecimal(precision, scale, w)
+        PqDuplicatePath(path, _) => PqDuplicatePath(path, w)
+        PqBadStatistics(path, _) => PqBadStatistics(path, w)
+        PqWriteBufferTooSmall(want, have, _) => PqWriteBufferTooSmall(want, have, w)
+        PqNoSuchColumn(path, _) => PqNoSuchColumn(path, w)
+        PqNoSuchRowGroup(index, count, _) => PqNoSuchRowGroup(index, count, w)
+
+fn probe_cursor() -> Cursor
+    bytes.cursor_le(bytes.zeros(1))

@@ -4,15 +4,15 @@
 source = "registry"
 url = "https://registry.novo-lang.org"
 req = "^0.1.0"
-version = "0.1.1"
-hash = "b9d738fd9ce07b72075993b45d7c6d8c2743c8b0b0be7761730469b55aaa63b1"
+version = "0.1.2"
+hash = "18740680faa207de0eb2627823c3d513d458e482686add0635419a6b7ca4ab1c"
 
 [bitstream-nv]
 source = "registry"
 url = "https://registry.novo-lang.org"
-req = "^0.0.1"
-version = "0.0.1"
-hash = "e445c7e82c01e2ade0d6199683d938849cf56a6e6b41ffd39490d6effc04c9e4"
+req = "^0.1.0"
+version = "0.1.0"
+hash = "61d89b97b1ee93444d281cf8a40cc587fbaee87a44a32ceefd5ba73fa6e1de78"
 
 [calendar-nv]
 source = "registry"
@@ -24,20 +24,20 @@ hash = "c81b54f47ee0efd44548a81c1427880e4a001e3133333b268b8d331ccd480e42"
 [flate-nv]
 source = "registry"
 url = "https://registry.novo-lang.org"
-req = "^0.0.2"
-version = "0.0.2"
-hash = "94526969eb11b1c539e1eaad561a1036c127902eb4d4c467f9c12fc098e4790c"
+req = "^0.1.0"
+version = "0.1.0"
+hash = "819c661d01f51e8c7174485d8e1c5903f8078115353390b657f4fe888b262c94"
 
 [lz4-nv]
 source = "registry"
 url = "https://registry.novo-lang.org"
-req = "^0.0.1"
-version = "0.0.1"
-hash = "faf635cd8b50931789c68c6710321e293a8e498795ac334bccdfe1155747fa87"
+req = "^0.1.0"
+version = "0.1.0"
+hash = "13eca022f3a5657c967ae13dba8041713830ba96d9048ae9cf2c191abc790c91"
 
 [zstd-nv]
 source = "registry"
 url = "https://registry.novo-lang.org"
-req = "^0.0.1"
-version = "0.0.1"
-hash = "60b68683b0df1668ce0d60f46fb466cf98892bee8f372e0ea1a62b55bd9889eb"
+req = "^0.1.0"
+version = "0.1.0"
+hash = "da80b04c57370cf2bcdd6dfe041c1bd54b0c7676a3f08f076c18061b08c6ad92"

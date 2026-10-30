@@ -1,8 +1,6 @@
 // pqencode.nv — the value encodings: how a page's bytes become values,
 // and which of them a first implementation should write.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // SEVEN ENCODINGS, AND A READER MUST HAVE ALL OF THEM.  A Parquet file
 // chooses an encoding per page, and a reader that implements a subset
 // fails on files it has no way to predict: the encoding is in the page
@@ -37,6 +35,9 @@
 // is 125 bytes, and a decoder that read a byte each reads eight times
 // too far.
 
+use std.bytes
+use std.float
+use std.list
 use arrowbuf
 use pqfault
 use pqtype
@@ -70,6 +71,10 @@ pub enum PqEncoding
     // per byte position.  Compresses far better under a general codec
     // because the high bytes of a float column are nearly constant.
     PqByteStreamSplit
+    // The data-page encoding of dictionary indices: one byte of bit width,
+    // then the hybrid runs.  `PLAIN_DICTIONARY` is the deprecated name
+    // for it on a data page.
+    PqRleDictionary
     PqUnknownEncodingCode(code: Int)
 
 // One decoded run of the hybrid encoding.
@@ -100,15 +105,45 @@ pub struct PqRleRun
 //         Err(_) => println("unknown")
 // ```
 pub fn encoding_of_code(code: Int) -> Result<PqEncoding, PqFault>
-    todo("parquet-nv.pqencode.encoding_of_code")
+    match code
+        0 => Ok(PqPlain)
+        2 => Ok(PqPlainDictionary)
+        3 => Ok(PqRle)
+        4 => Ok(PqBitPacked)
+        5 => Ok(PqDeltaBinaryPacked)
+        6 => Ok(PqDeltaLengthByteArray)
+        7 => Ok(PqDeltaByteArray)
+        8 => Ok(PqRleDictionary)
+        9 => Ok(PqByteStreamSplit)
+        _ => Err(PqUnknownEncoding(code, pqfault.no_where()))
 
 // The encoding's own code.
 pub fn encoding_code(e: PqEncoding) -> Int
-    todo("parquet-nv.pqencode.encoding_code")
+    match e
+        PqPlain                => 0
+        PqPlainDictionary      => 2
+        PqRle                  => 3
+        PqBitPacked            => 4
+        PqDeltaBinaryPacked    => 5
+        PqDeltaLengthByteArray => 6
+        PqDeltaByteArray       => 7
+        PqRleDictionary        => 8
+        PqByteStreamSplit      => 9
+        PqUnknownEncodingCode(code) => code
 
 // The encoding's name as the format spells it.
 pub fn encoding_name(e: PqEncoding) -> Str
-    todo("parquet-nv.pqencode.encoding_name")
+    match e
+        PqPlain                => "PLAIN"
+        PqPlainDictionary      => "PLAIN_DICTIONARY"
+        PqRle                  => "RLE"
+        PqBitPacked            => "BIT_PACKED"
+        PqDeltaBinaryPacked    => "DELTA_BINARY_PACKED"
+        PqDeltaLengthByteArray => "DELTA_LENGTH_BYTE_ARRAY"
+        PqDeltaByteArray       => "DELTA_BYTE_ARRAY"
+        PqRleDictionary        => "RLE_DICTIONARY"
+        PqByteStreamSplit      => "BYTE_STREAM_SPLIT"
+        PqUnknownEncodingCode(code) => "UNKNOWN(${code})"
 
 // What an encoding MEANS on the page that carries it.
 //
@@ -116,11 +151,21 @@ pub fn encoding_name(e: PqEncoding) -> Str
 // `PLAIN` on a dictionary page.  The call that keeps a reader from
 // looking for a plain values buffer that is not there.
 pub fn effective_encoding(e: PqEncoding, is_dictionary_page: Bool) -> PqEncoding
-    todo("parquet-nv.pqencode.effective_encoding")
+    match e
+        PqPlainDictionary =>
+            if is_dictionary_page
+                PqPlain
+            else
+                PqRleDictionary
+        other => other
 
 // Whether this encoding stores dictionary indices rather than values.
 pub fn is_dictionary_encoding(e: PqEncoding, is_dictionary_page: Bool) -> Bool
-    todo("parquet-nv.pqencode.is_dictionary_encoding")
+    if is_dictionary_page
+        return false
+    match effective_encoding(e, false)
+        PqRleDictionary => true
+        _               => false
 
 // Whether an encoding may be used with a physical type.
 //
@@ -129,7 +174,40 @@ pub fn is_dictionary_encoding(e: PqEncoding, is_dictionary_page: Bool) -> Bool
 // is fixed-width only.  A page whose pair is illegal is corrupt, and
 // checking is cheaper than decoding garbage.
 pub fn encoding_fits(e: PqEncoding, physical: PqPhysical) -> Bool
-    todo("parquet-nv.pqencode.encoding_fits")
+    match e
+        PqPlain                => true
+        PqPlainDictionary      => true
+        PqRleDictionary        => true
+        PqRle =>
+            match physical
+                PqBoolean => true
+                PqInt32   => true
+                PqInt64   => true
+                _         => false
+        PqBitPacked            => false
+        PqDeltaBinaryPacked =>
+            match physical
+                PqInt32 => true
+                PqInt64 => true
+                _       => false
+        PqDeltaLengthByteArray =>
+            match physical
+                PqByteArray => true
+                _           => false
+        PqDeltaByteArray =>
+            match physical
+                PqByteArray         => true
+                PqFixedLenByteArray => true
+                _                   => false
+        PqByteStreamSplit =>
+            match physical
+                PqFloat             => true
+                PqDouble            => true
+                PqInt32             => true
+                PqInt64             => true
+                PqFixedLenByteArray => true
+                _                   => false
+        PqUnknownEncodingCode(_) => false
 
 // ── PLAIN ───────────────────────────────────────────────────────────
 
@@ -140,19 +218,55 @@ pub fn encoding_fits(e: PqEncoding, physical: PqPhysical) -> Bool
 // module's header names, and it is why the answer is a function rather
 // than a multiplication at every call site.
 pub fn plain_size(physical: PqPhysical, type_length: Int, count: Int) -> Result<Int, PqFault>
-    todo("parquet-nv.pqencode.plain_size")
+    if count < 0
+        return Err(PqValueCountWrong(0, count, pqfault.no_where()))
+    match physical
+        PqBoolean => Ok((count + 7) / 8)
+        PqFixedLenByteArray =>
+            if type_length <= 0
+                return Err(PqBadTypeLength(type_length, pqfault.no_where()))
+            Ok(count * type_length)
+        PqByteArray => Err(PqEncodingUnsupported("PLAIN size of BYTE_ARRAY", pqfault.no_where()))
+        other => Ok(count * pqtype.fixed_width_bytes(other, 0))
 
 // Element `i` of a `PLAIN` fixed-width values buffer, as an integer.
 //
 // Covers `BOOLEAN`, `INT32`, `INT64` and `INT96`.
 pub fn plain_int_at(page: Bytes, values: arrowbuf.ArrowBuffer, physical: PqPhysical,
                     i: Int) -> Result<Int, PqFault>
-    todo("parquet-nv.pqencode.plain_int_at")
+    check_span(page, values)!
+    match physical
+        PqBoolean =>
+            if i < 0 or i >= values.len * 8
+                return Err(out_of(values.len * 8, i))
+            Ok((byte_of(page, values.start + i / 8) >> (i % 8)) & 1)
+        PqInt32 =>
+            let at = element_at(values, i, 4)!
+            let v = le_at(page, at, 4)
+            Ok((if v >= 2147483648 then v - 4294967296 else v))
+        PqInt64 =>
+            let at = element_at(values, i, 8)!
+            Ok(le_at(page, at, 8))
+        PqInt96 =>
+            // The low eight bytes are the nanoseconds of the day; the
+            // Julian day is the four bytes after them, and
+            // `pqarrow.int96_to_nanos` reads both.
+            let at = element_at(values, i, 12)!
+            Ok(le_at(page, at, 8))
+        _ => Err(PqEncodingUnsupported("PLAIN integer of ${pqtype.physical_name(physical)}", pqfault.no_where()))
 
 // Element `i` as a float — `FLOAT` and `DOUBLE`.
 pub fn plain_float_at(page: Bytes, values: arrowbuf.ArrowBuffer, physical: PqPhysical,
                       i: Int) -> Result<Float, PqFault>
-    todo("parquet-nv.pqencode.plain_float_at")
+    check_span(page, values)!
+    match physical
+        PqFloat =>
+            let at = element_at(values, i, 4)!
+            Ok(widen32(le_at(page, at, 4)))
+        PqDouble =>
+            let at = element_at(values, i, 8)!
+            Ok(float.from_bits(le_at(page, at, 8)))
+        _ => Err(PqEncodingUnsupported("PLAIN float of ${pqtype.physical_name(physical)}", pqfault.no_where()))
 
 // The span of element `i` of a `PLAIN` `BYTE_ARRAY` buffer.
 //
@@ -163,18 +277,46 @@ pub fn plain_float_at(page: Bytes, values: arrowbuf.ArrowBuffer, physical: PqPhy
 // this: a caller reading a whole page should walk once.
 pub fn plain_byte_array_at(page: Bytes, values: arrowbuf.ArrowBuffer,
                            i: Int) -> Result<arrowbuf.ArrowBuffer, PqFault>
-    todo("parquet-nv.pqencode.plain_byte_array_at")
+    check_span(page, values)!
+    var at = values.start
+    let end = values.start + values.len
+    var k = 0
+    loop
+        if at + 4 > end
+            return Err(PqRangeShort(at + 4 - values.start, values.len, pqfault.no_where()))
+        let n = le_at(page, at, 4)
+        if n > end - at - 4
+            return Err(PqRangeShort(at + 4 + n - values.start, values.len, pqfault.no_where()))
+        if k == i
+            return Ok(arrowbuf.buffer(at + 4, n))
+        at = at + 4 + n
+        k = k + 1
 
 // Every value's span in a `PLAIN` `BYTE_ARRAY` buffer, in one walk.
 pub fn plain_byte_array_spans(page: Bytes, values: arrowbuf.ArrowBuffer,
                               count: Int) -> Result<[arrowbuf.ArrowBuffer], PqFault>
-    todo("parquet-nv.pqencode.plain_byte_array_spans")
+    check_span(page, values)!
+    var out: [arrowbuf.ArrowBuffer] = []
+    var at = values.start
+    let end = values.start + values.len
+    for _ in 0..count
+        if at + 4 > end
+            return Err(PqRangeShort(at + 4 - values.start, values.len, pqfault.no_where()))
+        let n = le_at(page, at, 4)
+        if n > end - at - 4
+            return Err(PqRangeShort(at + 4 + n - values.start, values.len, pqfault.no_where()))
+        list.push(out, arrowbuf.buffer(at + 4, n))
+        at = at + 4 + n
+    Ok(out)
 
 // The span of element `i` of a `FIXED_LEN_BYTE_ARRAY` buffer, which IS
 // random access.
 pub fn plain_fixed_at(values: arrowbuf.ArrowBuffer, type_length: Int,
                       i: Int) -> Result<arrowbuf.ArrowBuffer, PqFault>
-    todo("parquet-nv.pqencode.plain_fixed_at")
+    if type_length <= 0
+        return Err(PqBadTypeLength(type_length, pqfault.no_where()))
+    let at = element_at(values, i, type_length)!
+    Ok(arrowbuf.buffer(at, type_length))
 
 // ── RLE / bit-packed hybrid ─────────────────────────────────────────
 
@@ -185,12 +327,54 @@ pub fn plain_fixed_at(values: arrowbuf.ArrowBuffer, type_length: Int,
 // needs every value calls one of the two `decode` functions.
 pub fn rle_runs(page: Bytes, span: arrowbuf.ArrowBuffer, bit_width: Int,
                 count: Int) -> Result<[PqRleRun], PqFault>
-    todo("parquet-nv.pqencode.rle_runs")
+    check_span(page, span)!
+    if bit_width < 0 or bit_width > 64
+        return Err(PqBadTypeLength(bit_width, pqfault.no_where()))
+    let end = span.start + span.len
+    let vbytes = (bit_width + 7) / 8
+    var runs: [PqRleRun] = []
+    var at = span.start
+    var left = count
+    while left > 0
+        let (header, next) = varint_at(page, at, end)!
+        at = next
+        if (header & 1) == 1
+            let groups = header >>> 1
+            if groups <= 0 or groups > 268435455
+                return Err(PqValueCountWrong(left, 0, pqfault.no_where()))
+            let want = groups * bit_width
+            let take = min_of(groups * 8, left)
+            let need = (take * bit_width + 7) / 8
+            if at + need > end
+                return Err(PqRangeShort(at + need - span.start, span.len, pqfault.no_where()))
+            let have = min_of(want, end - at)
+            list.push(runs, PqRleRun { is_packed: true, count: take, value: 0,
+                                       payload: arrowbuf.buffer(at, have) })
+            at = at + have
+            left = left - take
+        else
+            let n = header >>> 1
+            if n <= 0
+                return Err(PqValueCountWrong(left, 0, pqfault.no_where()))
+            if at + vbytes > end
+                return Err(PqRangeShort(at + vbytes - span.start, span.len, pqfault.no_where()))
+            let take = min_of(n, left)
+            list.push(runs, PqRleRun { is_packed: false, count: take, value: le_at(page, at, vbytes),
+                                       payload: arrowbuf.buffer(at, vbytes) })
+            at = at + vbytes
+            left = left - take
+    Ok(runs)
 
 // A LEVEL stream: a four-byte length prefix, then the runs.
 pub fn rle_decode_levels(page: Bytes, at: Int, bit_width: Int,
                          count: Int) -> Result<([Int], Int), PqFault>
-    todo("parquet-nv.pqencode.rle_decode_levels")
+    if at + 4 > bytes.len(page)
+        return Err(PqRangeShort(at + 4, bytes.len(page), pqfault.no_where()))
+    let n = le_at(page, at, 4)
+    if n < 0 or at + 4 + n > bytes.len(page)
+        return Err(PqRangeShort(at + 4 + n, bytes.len(page), pqfault.no_where()))
+    let runs = rle_runs(page, arrowbuf.buffer(at + 4, n), bit_width, count)!
+    Ok((run_values(page, runs, bit_width), at + 4 + n))
 
 // A dictionary INDEX stream: one byte of bit width, then the runs, and
 // NO length prefix.
@@ -199,11 +383,19 @@ pub fn rle_decode_levels(page: Bytes, at: Int, bit_width: Int,
 // bytes of error on every dictionary-encoded page there is.
 pub fn rle_decode_indices(page: Bytes, values: arrowbuf.ArrowBuffer,
                           count: Int) -> Result<[Int], PqFault>
-    todo("parquet-nv.pqencode.rle_decode_indices")
+    let width = rle_index_bit_width(page, values)!
+    let runs = rle_runs(page, arrowbuf.buffer(values.start + 1, values.len - 1), width, count)!
+    Ok(run_values(page, runs, width))
 
 // The bit width a dictionary index stream declares in its first byte.
 pub fn rle_index_bit_width(page: Bytes, values: arrowbuf.ArrowBuffer) -> Result<Int, PqFault>
-    todo("parquet-nv.pqencode.rle_index_bit_width")
+    check_span(page, values)!
+    if values.len < 1
+        return Err(PqRangeShort(1, 0, pqfault.no_where()))
+    let w = byte_of(page, values.start)
+    if w > 32
+        return Err(PqBadTypeLength(w, pqfault.no_where()))
+    Ok(w)
 
 // ── The delta encodings ─────────────────────────────────────────────
 
@@ -216,13 +408,23 @@ pub fn rle_index_bit_width(page: Bytes, values: arrowbuf.ArrowBuffer) -> Result<
 // jump everywhere.
 pub fn delta_binary_decode(page: Bytes, span: arrowbuf.ArrowBuffer,
                            count: Int) -> Result<[Int], PqFault>
-    todo("parquet-nv.pqencode.delta_binary_decode")
+    let (xs, _) = delta_at(page, span, count)!
+    Ok(xs)
 
 // A `DELTA_LENGTH_BYTE_ARRAY` page: the lengths, then the concatenated
 // bytes, answered as spans.
 pub fn delta_length_decode(page: Bytes, span: arrowbuf.ArrowBuffer,
                            count: Int) -> Result<[arrowbuf.ArrowBuffer], PqFault>
-    todo("parquet-nv.pqencode.delta_length_decode")
+    let (lens, end) = delta_at(page, span, count)!
+    var out: [arrowbuf.ArrowBuffer] = []
+    var at = end
+    let stop = span.start + span.len
+    for n in lens
+        if n < 0 or at + n > stop
+            return Err(PqRangeShort(at + n - span.start, span.len, pqfault.no_where()))
+        list.push(out, arrowbuf.buffer(at, n))
+        at = at + n
+    Ok(out)
 
 // A `DELTA_BYTE_ARRAY` page.
 //
@@ -233,7 +435,22 @@ pub fn delta_length_decode(page: Bytes, span: arrowbuf.ArrowBuffer,
 // here rather than discovered.
 pub fn delta_byte_array_decode(page: Bytes, span: arrowbuf.ArrowBuffer,
                                count: Int) -> Result<[Bytes], PqFault>
-    todo("parquet-nv.pqencode.delta_byte_array_decode")
+    let (prefixes, end1) = delta_at(page, span, count)!
+    let (suffixes, end2) = delta_at(page, arrowbuf.buffer(end1, span.start + span.len - end1), count)!
+    var out: [Bytes] = []
+    var at = end2
+    let stop = span.start + span.len
+    var previous = bytes.zeros(0)
+    for k in 0..count
+        let p = prefixes[k]
+        let s = suffixes[k]
+        if p < 0 or p > bytes.len(previous) or s < 0 or at + s > stop
+            return Err(PqRangeShort(at + s - span.start, span.len, pqfault.no_where()))
+        var value = bytes.concat([bytes.slice(previous, 0, p), bytes.slice(page, at, at + s)])
+        list.push(out, bytes.clone(value))
+        previous = bytes.clone(value)
+        at = at + s
+    Ok(out)
 
 // ── BYTE_STREAM_SPLIT ───────────────────────────────────────────────
 
@@ -245,7 +462,19 @@ pub fn delta_byte_array_decode(page: Bytes, span: arrowbuf.ArrowBuffer,
 // caller's memory.
 pub fn byte_stream_split_into(page: Bytes, span: arrowbuf.ArrowBuffer, width: Int, count: Int,
                               var dst: Cursor) -> Result<Int, PqFault>
-    todo("parquet-nv.pqencode.byte_stream_split_into")
+    check_span(page, span)!
+    if width <= 0 or count < 0
+        return Err(PqBadTypeLength(width, pqfault.no_where()))
+    let total = width * count
+    if span.len < total
+        return Err(PqRangeShort(total, span.len, pqfault.no_where()))
+    let have = dst.remaining()
+    if total > have
+        return Err(PqWriteBufferTooSmall(total, have, pqfault.no_where()))
+    for i in 0..count
+        for k in 0..width
+            dst.put_u8(byte_of(page, span.start + k * count + i))
+    Ok(total)
 
 // ── Writing ─────────────────────────────────────────────────────────
 
@@ -260,37 +489,97 @@ pub fn byte_stream_split_into(page: Bytes, span: arrowbuf.ArrowBuffer, width: In
 // writing when the size difference is measured on real data, which is a
 // decision for the implementation rather than the interface.
 pub fn writable_encodings() -> [PqEncoding]
-    todo("parquet-nv.pqencode.writable_encodings")
+    [PqPlain, PqRleDictionary, PqRle]
 
 // Whether this package's writer will emit an encoding.
 pub fn is_writable(e: PqEncoding) -> Bool
-    todo("parquet-nv.pqencode.is_writable")
+    match e
+        PqPlain         => true
+        PqRleDictionary => true
+        PqRle           => true
+        _               => false
 
 // `count` integers written `PLAIN` at a physical type's width.
 pub fn plain_write_ints(values: [Int], physical: PqPhysical,
                         var dst: Cursor) -> Result<Int, PqFault>
-    todo("parquet-nv.pqencode.plain_write_ints")
+    let width = match physical
+        PqInt32 => 4
+        PqInt64 => 8
+        _       => 0
+    if width == 0
+        return Err(PqEncodingUnsupported("PLAIN write of ${pqtype.physical_name(physical)}", pqfault.no_where()))
+    let want = width * list.len(values)
+    room(dst, want)!
+    for v in values
+        put_le(var dst, v, width)
+    Ok(want)
 
 // Floats written `PLAIN`.
 pub fn plain_write_floats(values: [Float], physical: PqPhysical,
                           var dst: Cursor) -> Result<Int, PqFault>
-    todo("parquet-nv.pqencode.plain_write_floats")
+    let width = match physical
+        PqFloat  => 4
+        PqDouble => 8
+        _        => 0
+    if width == 0
+        return Err(PqEncodingUnsupported("PLAIN write of ${pqtype.physical_name(physical)}", pqfault.no_where()))
+    let want = width * list.len(values)
+    room(dst, want)!
+    for v in values
+        if width == 4
+            put_le(var dst, narrow32(v), 4)
+        else
+            put_le(var dst, float.to_bits(v), 8)
+    Ok(want)
 
 // Booleans written `PLAIN` — bit-packed, LSB first.
 pub fn plain_write_bools(values: [Bool], var dst: Cursor) -> Result<Int, PqFault>
-    todo("parquet-nv.pqencode.plain_write_bools")
+    let want = (list.len(values) + 7) / 8
+    room(dst, want)!
+    var acc = 0
+    var n = 0
+    for v in values
+        if v
+            acc = acc | (1 << n)
+        n = n + 1
+        if n == 8
+            dst.put_u8(acc)
+            acc = 0
+            n = 0
+    if n > 0
+        dst.put_u8(acc)
+    Ok(want)
 
 // Byte arrays written `PLAIN`, each with its four-byte length.
 pub fn plain_write_byte_arrays(values: [Bytes], var dst: Cursor) -> Result<Int, PqFault>
-    todo("parquet-nv.pqencode.plain_write_byte_arrays")
+    var want = 0
+    for v in values
+        want = want + 4 + bytes.len(v)
+    room(dst, want)!
+    for v in values
+        put_le(var dst, bytes.len(v), 4)
+        dst.put_bytes(v)
+    Ok(want)
 
 // A hybrid-encoded stream with the dictionary-index framing.
 pub fn rle_write_indices(indices: [Int], bit_width: Int, var dst: Cursor) -> Result<Int, PqFault>
-    todo("parquet-nv.pqencode.rle_write_indices")
+    if bit_width < 0 or bit_width > 32
+        return Err(PqBadTypeLength(bit_width, pqfault.no_where()))
+    let body = hybrid(indices, bit_width)
+    room(dst, 1 + bytes.len(body))!
+    dst.put_u8(bit_width)
+    dst.put_bytes(body)
+    Ok(1 + bytes.len(body))
 
 // A hybrid-encoded stream with the level framing.
 pub fn rle_write_levels(levels: [Int], bit_width: Int, var dst: Cursor) -> Result<Int, PqFault>
-    todo("parquet-nv.pqencode.rle_write_levels")
+    if bit_width < 0 or bit_width > 32
+        return Err(PqBadTypeLength(bit_width, pqfault.no_where()))
+    let body = hybrid(levels, bit_width)
+    room(dst, 4 + bytes.len(body))!
+    put_le(var dst, bytes.len(body), 4)
+    dst.put_bytes(body)
+    Ok(4 + bytes.len(body))
 
 // An upper bound on the hybrid encoding of this many values at this bit
 // width.
@@ -299,4 +588,248 @@ pub fn rle_write_levels(levels: [Int], bit_width: Int, var dst: Cursor) -> Resul
 // what a caller must size for, and it is what makes the bound worth
 // publishing rather than guessing.
 pub fn rle_bound(count: Int, bit_width: Int) -> Int
-    todo("parquet-nv.pqencode.rle_bound")
+    let groups = (count + 7) / 8
+    groups * (bit_width + 1) + 16
+
+
+// ── the parts the decoders and encoders share ───────────────────────
+
+fn byte_of(page: Bytes, i: Int) -> Int
+    bytes.byte_at(page, i) ?? 0
+
+fn min_of(a: Int, b: Int) -> Int
+    if a < b
+        a
+    else
+        b
+
+// An unsigned little-endian integer of `width` bytes at `at`.
+fn le_at(page: Bytes, at: Int, width: Int) -> Int
+    var v = 0
+    for k in 0..width
+        v = v | (byte_of(page, at + k) << (8 * k))
+    v
+
+fn put_le(var dst: Cursor, v: Int, width: Int)
+    for k in 0..width
+        dst.put_u8((v >> (8 * k)) & 255)
+
+fn room(dst: Cursor, n: Int) -> Result<Unit, PqFault>
+    let left = dst.remaining()
+    if n > left
+        return Err(PqWriteBufferTooSmall(n, left, pqfault.no_where()))
+    Ok()
+
+// A span that lies inside its page.
+fn check_span(page: Bytes, span: arrowbuf.ArrowBuffer) -> Result<Unit, PqFault>
+    if span.start < 0 or span.len < 0 or span.start + span.len > bytes.len(page)
+        return Err(PqRangeShort(span.start + span.len, bytes.len(page), pqfault.no_where()))
+    Ok()
+
+fn out_of(count: Int, i: Int) -> PqFault
+    PqValueCountWrong(count, i + 1, pqfault.no_where())
+
+// Where element `i` of `width`-byte values starts, if it is inside the span.
+fn element_at(values: arrowbuf.ArrowBuffer, i: Int, width: Int) -> Result<Int, PqFault>
+    if i < 0 or width <= 0 or i >= values.len / width
+        return Err(out_of(values.len / (if width <= 0 then 1 else width), i))
+    Ok(values.start + i * width)
+
+// An unsigned varint inside `[at, end)`, and the position after it.
+fn varint_at(page: Bytes, at: Int, end: Int) -> Result<(Int, Int), PqFault>
+    var value = 0
+    var shift = 0
+    var i = at
+    loop
+        if i >= end or shift > 63
+            return Err(PqRangeShort(i + 1, end, pqfault.no_where()))
+        let b = byte_of(page, i)
+        value = value | ((b & 127) << shift)
+        i = i + 1
+        if (b & 128) == 0
+            return Ok((value, i))
+        shift = shift + 7
+
+fn unzig(v: Int) -> Int
+    (v >>> 1) ^ (0 - (v & 1))
+
+// `width` bits starting at bit `bit` of the page, least significant bit first.
+fn bits_of(page: Bytes, bit: Int, width: Int) -> Int
+    var v = 0
+    var got = 0
+    var pos = bit
+    while got < width
+        let b = byte_of(page, pos / 8)
+        let off = pos % 8
+        let take = min_of(8 - off, width - got)
+        v = v | (((b >> off) & ((1 << take) - 1)) << got)
+        got = got + take
+        pos = pos + take
+    v
+
+// The values of the runs, in order.
+pub fn run_values(page: Bytes, runs: [PqRleRun], width: Int) -> [Int]
+    var out: [Int] = []
+    for r in runs
+        if r.is_packed
+            for k in 0..r.count
+                list.push(out, bits_of(page, r.payload.start * 8 + k * width, width))
+        else
+            for _ in 0..r.count
+                list.push(out, r.value)
+    out
+
+// A DELTA_BINARY_PACKED stream: `count` values and the position after
+// the last byte the stream needs.
+fn delta_at(page: Bytes, span: arrowbuf.ArrowBuffer, count: Int) -> Result<([Int], Int), PqFault>
+    check_span(page, span)!
+    let end = span.start + span.len
+    let (block, a) = varint_at(page, span.start, end)!
+    let (minis, b) = varint_at(page, a, end)!
+    let (total, c) = varint_at(page, b, end)!
+    let (first_raw, d) = varint_at(page, c, end)!
+    if block <= 0 or minis <= 0 or block % minis != 0 or (block / minis) % 8 != 0
+        return Err(PqBadTypeLength(block, pqfault.no_where()))
+    if total != count
+        return Err(PqValueCountWrong(count, total, pqfault.no_where()))
+    var out: [Int] = []
+    if count == 0
+        return Ok((out, a + 0 + (d - a)))
+    var value = unzig(first_raw)
+    list.push(out, value)
+    var at = d
+    let per = block / minis
+    while list.len(out) < count
+        let (md_raw, e) = varint_at(page, at, end)!
+        let min_delta = unzig(md_raw)
+        at = e
+        if at + minis > end
+            return Err(PqRangeShort(at + minis - span.start, span.len, pqfault.no_where()))
+        let widths_at = at
+        at = at + minis
+        for m in 0..minis
+            if list.len(out) < count
+                let w = byte_of(page, widths_at + m)
+                if w > 64
+                    return Err(PqBadTypeLength(w, pqfault.no_where()))
+                let need = per * w / 8
+                if at + need > end
+                    return Err(PqRangeShort(at + need - span.start, span.len, pqfault.no_where()))
+                for k in 0..per
+                    if list.len(out) < count
+                        value = value + min_delta + bits_of(page, at * 8 + k * w, w)
+                        list.push(out, value)
+                at = at + need
+    Ok((out, at))
+
+// The bits of a float as an IEEE binary32 value, rounded to nearest
+// with ties to even.
+fn narrow32(v: Float) -> Int
+    let raw = float.to_bits(v)
+    let sign = ((raw >>> 63) & 1) << 31
+    let exp = (raw >>> 52) & 2047
+    let frac = raw & 4503599627370495
+    if exp == 2047
+        return sign | (255 << 23) | (if frac != 0 then 1 << 22 else 0)
+    let biased = exp - 1023 + 127
+    if exp == 0 or biased < 0 - 23
+        return sign
+    if biased <= 0
+        return sign | rounded(frac | 4503599627370496, 52 - 23 + 1 - biased)
+    let r = rounded((biased << 52) | frac, 52 - 23)
+    if r >= (255 << 23)
+        return sign | (255 << 23)
+    sign | r
+
+// `x` shifted right by `s` bits, rounded to nearest with ties to even.
+fn rounded(x: Int, s: Int) -> Int
+    let q = x >> s
+    let rest = x & ((1 << s) - 1)
+    let half = 1 << (s - 1)
+    if rest > half or rest == half and (q & 1) == 1
+        return q + 1
+    q
+
+// The binary64 value of binary32 bits.
+fn widen32(raw: Int) -> Float
+    let sign = (raw >> 31) & 1
+    let exp = (raw >> 23) & 255
+    var frac = raw & 8388607
+    let top = sign << 63
+    if exp == 255
+        return float.from_bits(top | (2047 << 52) | (frac << 29))
+    if exp == 0
+        if frac == 0
+            return float.from_bits(top)
+        // A subnormal: shift the fraction up until its leading one is
+        // the implicit bit, counting the shifts off the exponent.
+        var shift = 0
+        for _ in 0..23
+            if (frac & (1 << 23)) == 0
+                frac = frac << 1
+                shift = shift + 1
+        return float.from_bits(top | ((1 - 127 - shift + 1023) << 52) | ((frac & 8388607) << 29))
+    float.from_bits(top | ((exp - 127 + 1023) << 52) | (frac << 29))
+
+// The hybrid encoding of `values`: a run of eight or more equal values
+// is a run-length run, and everything between such runs is bit-packed in
+// groups of eight, the last group padded with zeros.
+fn hybrid(values: [Int], width: Int) -> Bytes
+    let n = list.len(values)
+    var out = bytes.zeros(rle_bound(n, width) + 16)
+    var c = bytes.cursor_le(var out)
+    var i = 0
+    while i < n
+        let r = run_at(values, i)
+        if r >= 8
+            put_uvarint(var c, r << 1)
+            put_le(var c, values[i], (width + 7) / 8)
+            i = i + r
+        else
+            var groups = 0
+            let start = i
+            var more = true
+            while more and i < n
+                groups = groups + 1
+                i = i + 8
+                more = i < n and run_at(values, i) < 8
+            put_uvarint(var c, (groups << 1) | 1)
+            pack(var c, values, start, groups * 8, width)
+    let used = c.pos()
+    bytes.slice(c.finish(), 0, used)
+
+// How many equal values start at `i`.
+fn run_at(values: [Int], i: Int) -> Int
+    var j = i + 1
+    while j < list.len(values) and values[j] == values[i]
+        j = j + 1
+    j - i
+
+fn put_uvarint(var c: Cursor, value: Int)
+    var v = value
+    loop
+        if (v >>> 7) == 0
+            c.put_u8(v & 127)
+            return
+        c.put_u8((v & 127) | 128)
+        v = v >>> 7
+
+// `slots` values from `start`, `width` bits each, least significant bit
+// first; slots past the end of `values` are zero.
+fn pack(var c: Cursor, values: [Int], start: Int, slots: Int, width: Int)
+    var acc = 0
+    var have = 0
+    for k in 0..slots
+        let v = if start + k < list.len(values)
+            values[start + k]
+        else
+            0
+        for b in 0..width
+            acc = acc | (((v >> b) & 1) << have)
+            have = have + 1
+            if have == 8
+                c.put_u8(acc)
+                acc = 0
+                have = 0
+    if have > 0
+        c.put_u8(acc)

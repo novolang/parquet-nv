@@ -2,8 +2,6 @@
 // null three levels deep, and a list of lists, in two integer streams
 // beside the values.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // THIS IS THE PART OF PARQUET THAT IS NOT OBVIOUS, so it gets its own
 // module and its own argument.  A column chunk stores only the LEAF
 // VALUES that actually exist — no placeholders for nulls, no structure
@@ -44,7 +42,10 @@
 //     and it is what the RLE/bit-packed hybrid decoder is parameterised
 //     by.
 
+use std.bytes
+use std.list
 use arrowbuf
+use pqencode
 use pqfault
 use pqtype
 
@@ -79,7 +80,12 @@ pub struct PqLevels
 //     println("${pqlevel.bit_width(3)}")
 // ```
 pub fn bit_width(max_level: Int) -> Int
-    todo("parquet-nv.pqlevel.bit_width")
+    var n = 0
+    var v = max_level
+    while v > 0
+        n = n + 1
+        v = v >> 1
+    n
 
 // Whether a level stream is present at all for this maximum.
 //
@@ -88,7 +94,7 @@ pub fn bit_width(max_level: Int) -> Int
 // a reader of a flat required column from consuming four bytes of
 // values as a length.
 pub fn stream_is_present(max_level: Int) -> Bool
-    todo("parquet-nv.pqlevel.stream_is_present")
+    max_level > 0
 
 // The levels of a v1 data page, located within its decompressed bytes.
 //
@@ -98,32 +104,55 @@ pub fn stream_is_present(max_level: Int) -> Bool
 // main reason the two page versions are read by different code, and why
 // this takes the version rather than guessing.
 pub fn levels_of_v1(page: Bytes, at: Int, c: PqColumn, count: Int) -> Result<PqLevels, PqFault>
-    todo("parquet-nv.pqlevel.levels_of_v1")
+    var at_now = at
+    var rep = arrowbuf.no_buffer()
+    var def = arrowbuf.no_buffer()
+    if c.max_repetition_level > 0
+        rep = framed(page, at_now)!
+        at_now = rep.start + rep.len
+    if c.max_definition_level > 0
+        def = framed(page, at_now)!
+    Ok(PqLevels { definition: def, repetition: rep, has_definition: c.max_definition_level > 0,
+                  has_repetition: c.max_repetition_level > 0, max_definition: c.max_definition_level,
+                  max_repetition: c.max_repetition_level, count: count })
 
 // The levels of a v2 data page, whose streams are uncompressed and
 // whose lengths the header gave.
 pub fn levels_of_v2(page: Bytes, at: Int, definition_len: Int, repetition_len: Int, c: PqColumn,
                     count: Int) -> Result<PqLevels, PqFault>
-    todo("parquet-nv.pqlevel.levels_of_v2")
+    if definition_len < 0 or repetition_len < 0 or at < 0 or at + definition_len + repetition_len > bytes.len(page)
+        return Err(PqRangeShort(at + definition_len + repetition_len, bytes.len(page), pqfault.no_where()))
+    Ok(PqLevels { definition: arrowbuf.buffer(at + repetition_len, definition_len),
+                  repetition: arrowbuf.buffer(at, repetition_len),
+                  has_definition: c.max_definition_level > 0,
+                  has_repetition: c.max_repetition_level > 0,
+                  max_definition: c.max_definition_level, max_repetition: c.max_repetition_level,
+                  count: count })
 
 // The definition level at a slot.
 pub fn definition_at(page: Bytes, l: PqLevels, i: Int) -> Result<Int, PqFault>
-    todo("parquet-nv.pqlevel.definition_at")
+    let all = definitions(page, l)!
+    if i < 0 or i >= list.len(all)
+        return Err(PqValueCountWrong(l.count, i + 1, pqfault.no_where()))
+    Ok(all[i])
 
 // The repetition level at a slot.
 pub fn repetition_at(page: Bytes, l: PqLevels, i: Int) -> Result<Int, PqFault>
-    todo("parquet-nv.pqlevel.repetition_at")
+    let all = repetitions(page, l)!
+    if i < 0 or i >= list.len(all)
+        return Err(PqValueCountWrong(l.count, i + 1, pqfault.no_where()))
+    Ok(all[i])
 
 // Every definition level of a page, decoded.
 //
 // The materialising call, for a caller that is about to walk the whole
 // page anyway.  `definition_at` is the one for a caller that is not.
 pub fn definitions(page: Bytes, l: PqLevels) -> Result<[Int], PqFault>
-    todo("parquet-nv.pqlevel.definitions")
+    decoded(page, l.definition, l.has_definition, l.max_definition, l.count)
 
 // Every repetition level of a page, decoded.
 pub fn repetitions(page: Bytes, l: PqLevels) -> Result<[Int], PqFault>
-    todo("parquet-nv.pqlevel.repetitions")
+    decoded(page, l.repetition, l.has_repetition, l.max_repetition, l.count)
 
 // Whether the slot at `i` has a stored value.
 //
@@ -131,7 +160,8 @@ pub fn repetitions(page: Bytes, l: PqLevels) -> Result<[Int], PqFault>
 // most-used question in a decoder, and the one that says how many
 // values a page really stores: `stored_count` is this, counted.
 pub fn is_stored(page: Bytes, l: PqLevels, i: Int) -> Result<Bool, PqFault>
-    todo("parquet-nv.pqlevel.is_stored")
+    let d = definition_at(page, l, i)!
+    Ok(d == l.max_definition)
 
 // How many of a page's slots have a stored value.
 //
@@ -139,7 +169,12 @@ pub fn is_stored(page: Bytes, l: PqLevels, i: Int) -> Result<Bool, PqFault>
 // that is half null stores five hundred values, and a decoder that
 // asked the values buffer for a thousand reads past its end.
 pub fn stored_count(page: Bytes, l: PqLevels) -> Result<Int, PqFault>
-    todo("parquet-nv.pqlevel.stored_count")
+    let ds = definitions(page, l)!
+    var n = 0
+    for d in ds
+        if d == l.max_definition
+            n = n + 1
+    Ok(n)
 
 // **The slots at which a new record begins.**
 //
@@ -149,7 +184,14 @@ pub fn stored_count(page: Bytes, l: PqLevels) -> Result<Int, PqFault>
 // repetition level is not zero is refused rather than assembled from,
 // because its boundaries cannot be recovered.
 pub fn record_starts(page: Bytes, l: PqLevels) -> Result<[Int], PqFault>
-    todo("parquet-nv.pqlevel.record_starts")
+    let rs = repetitions(page, l)!
+    var out: [Int] = []
+    if list.len(rs) > 0 and rs[0] != 0
+        return Err(PqFirstRepetitionNotZero(rs[0], pqfault.no_where()))
+    for i in 0..list.len(rs)
+        if rs[i] == 0
+            list.push(out, i)
+    Ok(out)
 
 // How many records a page's slots cover.
 //
@@ -157,7 +199,8 @@ pub fn record_starts(page: Bytes, l: PqLevels) -> Result<[Int], PqFault>
 // row count — and what a page header's `num_values` does NOT say, since
 // that counts slots.
 pub fn record_count(page: Bytes, l: PqLevels) -> Result<Int, PqFault>
-    todo("parquet-nv.pqlevel.record_count")
+    let starts = record_starts(page, l)!
+    Ok(list.len(starts))
 
 // At which ancestor the value at a slot is absent.
 //
@@ -168,7 +211,7 @@ pub fn record_count(page: Bytes, l: PqLevels) -> Result<Int, PqFault>
 // null" — three different facts one number distinguishes, and the whole
 // reason the level is not a boolean.
 pub fn absent_at_depth(page: Bytes, l: PqLevels, i: Int) -> Result<Int, PqFault>
-    todo("parquet-nv.pqlevel.absent_at_depth")
+    definition_at(page, l, i)
 
 // Whether a definition level means "an empty repeated group" rather
 // than "a null".
@@ -178,13 +221,45 @@ pub fn absent_at_depth(page: Bytes, l: PqLevels, i: Int) -> Result<Int, PqFault>
 // why this takes the column and a bare level comparison cannot answer
 // it.
 pub fn is_empty_list_level(c: PqColumn, path: [PqSchemaElement], level: Int) -> Bool
-    todo("parquet-nv.pqlevel.is_empty_list_level")
+    if level < 0 or level >= c.max_definition_level
+        return false
+    var seen = 0
+    for e in path
+        match e.repetition
+            PqRequired => seen = seen
+            PqOptional =>
+                if seen == level
+                    return false
+                seen = seen + 1
+            PqRepeated =>
+                if seen == level
+                    return true
+                seen = seen + 1
+    false
 
 // Every way a level stream contradicts its column or itself — a level
 // past the maximum, a first repetition level that is not zero, a count
 // that does not match the header.
 pub fn check_levels(page: Bytes, l: PqLevels, c: PqColumn) -> [PqFault]
-    todo("parquet-nv.pqlevel.check_levels")
+    var out: [PqFault] = []
+    if l.max_definition != c.max_definition_level or l.max_repetition != c.max_repetition_level
+        list.push(out, PqLevelOutOfRange(l.max_definition, c.max_definition_level, pqfault.no_where()))
+        return out
+    match definitions(page, l)
+        Err(f) => list.push(out, f)
+        Ok(ds) =>
+            for d in ds
+                if d < 0 or d > c.max_definition_level
+                    list.push(out, PqLevelOutOfRange(d, c.max_definition_level, pqfault.no_where()))
+    match repetitions(page, l)
+        Err(f) => list.push(out, f)
+        Ok(rs) =>
+            if list.len(rs) > 0 and rs[0] != 0
+                list.push(out, PqFirstRepetitionNotZero(rs[0], pqfault.no_where()))
+            for r in rs
+                if r < 0 or r > c.max_repetition_level
+                    list.push(out, PqLevelOutOfRange(r, c.max_repetition_level, pqfault.no_where()))
+    out
 
 // ── Writing ─────────────────────────────────────────────────────────
 
@@ -194,16 +269,21 @@ pub fn check_levels(page: Bytes, l: PqLevels, c: PqColumn) -> [PqFault]
 // empty stream rather than no stream is the mistake this module's
 // header names.
 pub fn flat_levels(count: Int) -> PqLevels
-    todo("parquet-nv.pqlevel.flat_levels")
+    PqLevels { definition: arrowbuf.no_buffer(), repetition: arrowbuf.no_buffer(), has_definition: false,
+               has_repetition: false, max_definition: 0, max_repetition: 0, count: count }
 
 // A definition stream, written into a cursor with the RLE/bit-packed
 // hybrid encoding at the column's own bit width.
 pub fn write_definitions(levels: [Int], c: PqColumn, var dst: Cursor) -> Result<Int, PqFault>
-    todo("parquet-nv.pqlevel.write_definitions")
+    if c.max_definition_level == 0
+        return Ok(0)
+    pqencode.rle_write_levels(levels, bit_width(c.max_definition_level), var dst)
 
 // A repetition stream, likewise.
 pub fn write_repetitions(levels: [Int], c: PqColumn, var dst: Cursor) -> Result<Int, PqFault>
-    todo("parquet-nv.pqlevel.write_repetitions")
+    if c.max_repetition_level == 0
+        return Ok(0)
+    pqencode.rle_write_levels(levels, bit_width(c.max_repetition_level), var dst)
 
 // An upper bound on the bytes a level stream of this many entries
 // needs.
@@ -212,4 +292,38 @@ pub fn write_repetitions(levels: [Int], c: PqColumn, var dst: Cursor) -> Result<
 // depends on the run structure and a caller allocating a page buffer
 // needs a number first.
 pub fn level_bound(count: Int, max_level: Int) -> Int
-    todo("parquet-nv.pqlevel.level_bound")
+    if max_level <= 0
+        return 0
+    4 + pqencode.rle_bound(count, bit_width(max_level))
+
+
+// Where a page's values begin once its v1 level streams are skipped,
+// given where the streams began.
+pub fn levels_end(l: PqLevels, at: Int) -> Int
+    var end = at
+    if l.has_repetition
+        end = l.repetition.start + l.repetition.len
+    if l.has_definition
+        end = l.definition.start + l.definition.len
+    end
+
+// A v1 stream: a four-byte length, then that many bytes.  The span
+// answered is the bytes, without the length.
+fn framed(page: Bytes, at: Int) -> Result<arrowbuf.ArrowBuffer, PqFault>
+    if at < 0 or at + 4 > bytes.len(page)
+        return Err(PqRangeShort(at + 4, bytes.len(page), pqfault.no_where()))
+    var n = 0
+    for k in 0..4
+        n = n | ((bytes.byte_at(page, at + k) ?? 0) << (8 * k))
+    if at + 4 + n > bytes.len(page)
+        return Err(PqRangeShort(at + 4 + n, bytes.len(page), pqfault.no_where()))
+    Ok(arrowbuf.buffer(at + 4, n))
+
+// Every level of one stream.  An absent stream is `count` zeros.
+fn decoded(page: Bytes, span: arrowbuf.ArrowBuffer, present: Bool, max_level: Int,
+           count: Int) -> Result<[Int], PqFault>
+    if not present
+        return Ok(list.zeros(count))
+    let width = bit_width(max_level)
+    let runs = pqencode.rle_runs(page, span, width, count)!
+    Ok(pqencode.run_values(page, runs, width))

@@ -28,7 +28,7 @@ fn nothing_claimed() -> PqStats
               has_max: false, min_value_span: arrowbuf.buffer(0, 0),
               max_value_span: arrowbuf.buffer(0, 0), has_min_value: false, has_max_value: false,
               null_count: 0, has_null_count: false, distinct_count: 0,
-              has_distinct_count: false, is_max_value_exact: false, is_min_value_exact: false }
+              has_distinct_count: false, is_max_value_exact: false, is_min_value_exact: false, body: bytes.zeros(0) }
 
 // Statistics carrying only the deprecated, signed-comparison bounds.
 fn signed_only() -> PqStats
@@ -36,7 +36,7 @@ fn signed_only() -> PqStats
               has_max: true, min_value_span: arrowbuf.buffer(0, 0),
               max_value_span: arrowbuf.buffer(0, 0), has_min_value: false, has_max_value: false,
               null_count: 0, has_null_count: true, distinct_count: 0,
-              has_distinct_count: false, is_max_value_exact: true, is_min_value_exact: true }
+              has_distinct_count: false, is_max_value_exact: true, is_min_value_exact: true, body: bytes.zeros(0) }
 
 // Statistics carrying the unsigned-ordering bounds as well.
 fn unsigned_too() -> PqStats
@@ -44,7 +44,7 @@ fn unsigned_too() -> PqStats
               has_max: true, min_value_span: arrowbuf.buffer(20, 2),
               max_value_span: arrowbuf.buffer(22, 2), has_min_value: true,
               has_max_value: true, null_count: 0, has_null_count: true, distinct_count: 0,
-              has_distinct_count: false, is_max_value_exact: true, is_min_value_exact: true }
+              has_distinct_count: false, is_max_value_exact: true, is_min_value_exact: true, body: bytes.zeros(0) }
 
 // One required or optional leaf directly under the root.
 fn column_of(name: Str, max_definition: Int, physical: PqPhysical) -> PqColumn

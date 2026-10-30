@@ -60,7 +60,7 @@ arrow-nv = "^0.1.0"
 #
 # Parquet's `GZIP` codec is a gzip stream per page, which is
 # `inflate.decompress(page, GzipWrapped)` and nothing else.  `core`.
-flate-nv = "^0.0.2"
+flate-nv = "^0.1.0"
 
 # zstd-nv, FOR THE `ZSTD` PAGE COMPRESSION.
 #
@@ -68,7 +68,7 @@ flate-nv = "^0.0.2"
 # the one whose window limit has to cross an interface before anything
 # is allocated — which zstd-nv already makes the caller state, so
 # `pqcomp` passes the caller's budget straight through.
-zstd-nv = "^0.0.1"
+zstd-nv = "^0.1.0"
 
 # lz4-nv, FOR THE `LZ4_RAW` PAGE COMPRESSION.
 #
@@ -76,7 +76,7 @@ zstd-nv = "^0.0.1"
 # this is `lz4block.decompress` and not `lz4read`.  The older `LZ4`
 # codec id is a different, ambiguous thing that two implementations
 # disagreed about; `pqcomp` refuses it by name rather than guessing.
-lz4-nv = "^0.0.1"
+lz4-nv = "^0.1.0"
 
 # DELIBERATELY ABSENT, and each one is a row rather than a shortcoming:
 #

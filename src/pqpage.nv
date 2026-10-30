@@ -1,8 +1,6 @@
 // pqpage.nv — the page: its header, its two versions, and the payload
 // layout each of them implies.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // A COLUMN CHUNK IS A SEQUENCE OF PAGES WITH NO INDEX INSIDE IT.  A
 // page header is a thrift struct written immediately before the page's
 // bytes, and the only way to find page `n` is to read pages `0` to
@@ -41,10 +39,14 @@
 // thrift struct is, and mixing them up is caught at the kind rather
 // than at the fourth field.
 
+use std.bytes
+use std.list
 use arrowbuf
+use flatecheck
 use pqencode
 use pqmeta
 use pqfault
+use pqthrift
 use pqtype
 
 // Which kind of page a header describes.
@@ -120,16 +122,108 @@ pub struct PqDictionaryHeader
 //     println("a page header is a thrift struct before its bytes")
 // ```
 pub fn read_header(src: Bytes, at: Int) -> Result<PqPageHeader, PqFault>
-    todo("parquet-nv.pqpage.read_header")
+    if at < 0 or at >= bytes.len(src)
+        return Err(PqRangeShort(at + 1, bytes.len(src), pqfault.in_footer(at)))
+    var cur = pqthrift.enter_struct(pqthrift.cursor(at))
+    var code = 0 - 1
+    var unc = 0
+    var comp = 0
+    var crc = 0
+    var has_crc = false
+    loop
+        let (after, f) = pqthrift.read_field(src, cur)!
+        cur = after
+        match f.kind
+            PqThriftStop => break
+            _            => 0
+        match f.id
+            1 =>
+                let (c2, v) = pqthrift.read_i32(src, cur)!
+                cur = c2
+                code = v
+            2 =>
+                let (c2, v) = pqthrift.read_i32(src, cur)!
+                cur = c2
+                unc = v
+            3 =>
+                let (c2, v) = pqthrift.read_i32(src, cur)!
+                cur = c2
+                comp = v
+            4 =>
+                let (c2, v) = pqthrift.read_i32(src, cur)!
+                cur = c2
+                crc = v
+                has_crc = true
+            _ => cur = pqthrift.skip_field(src, cur, f.kind)!
+    if code < 0
+        return Err(PqThriftMissingField("PageHeader", 1, pqfault.in_footer(cur.at)))
+    let kind = kind_of_code(code)!
+    if unc < 0 or comp < 0
+        return Err(PqThriftLengthPastEnd(if unc < 0 then unc else comp, 0, pqfault.in_footer(cur.at)))
+    Ok(PqPageHeader { kind: kind, compressed_size: comp, uncompressed_size: unc, crc: crc,
+                      has_crc: has_crc, payload_at: cur.at, header_len: cur.at - at })
 
 // A data page's fields, for a header whose kind is one of the two data
 // kinds.
 pub fn read_data_page(src: Bytes, h: PqPageHeader) -> Result<PqDataPage, PqFault>
-    todo("parquet-nv.pqpage.read_data_page")
+    let start = h.payload_at - h.header_len
+    let wanted = match h.kind
+        PqDataPageV1 => 5
+        PqDataPageV2 => 8
+        _            => 0 - 1
+    if wanted < 0
+        return Err(PqThriftMissingField("DataPageHeader", 5, pqfault.in_footer(start)))
+    var cur = pqthrift.enter_struct(pqthrift.cursor(start))
+    loop
+        let (after, f) = pqthrift.read_field(src, cur)!
+        cur = after
+        match f.kind
+            PqThriftStop => break
+            _            => 0
+        if f.id == wanted
+            if wanted == 5
+                let (_, d) = read_v1_fields(src, cur)!
+                return Ok(d)
+            let (_, d) = read_v2_fields(src, cur)!
+            return Ok(d)
+        cur = pqthrift.skip_field(src, cur, f.kind)!
+    Err(PqThriftMissingField("DataPageHeader", wanted, pqfault.in_footer(start)))
 
 // A dictionary page's fields.
 pub fn read_dictionary_header(src: Bytes, h: PqPageHeader) -> Result<PqDictionaryHeader, PqFault>
-    todo("parquet-nv.pqpage.read_dictionary_header")
+    let start = h.payload_at - h.header_len
+    var cur = pqthrift.enter_struct(pqthrift.cursor(start))
+    loop
+        let (after, f) = pqthrift.read_field(src, cur)!
+        cur = after
+        match f.kind
+            PqThriftStop => break
+            _            => 0
+        if f.id == 7
+            cur = pqthrift.enter_struct(cur)
+            var n = 0
+            var enc = PqPlain
+            var sorted = false
+            loop
+                let (a2, g) = pqthrift.read_field(src, cur)!
+                cur = a2
+                match g.kind
+                    PqThriftStop => break
+                    _            => 0
+                match g.id
+                    1 =>
+                        let (c2, v) = pqthrift.read_i32(src, cur)!
+                        cur = c2
+                        n = v
+                    2 =>
+                        let (c2, v) = pqthrift.read_i32(src, cur)!
+                        cur = c2
+                        enc = pqencode.encoding_of_code(v)!
+                    3 => sorted = pqthrift.read_bool(g)
+                    _ => cur = pqthrift.skip_field(src, cur, g.kind)!
+            return Ok(PqDictionaryHeader { num_values: n, encoding: enc, is_sorted: sorted })
+        cur = pqthrift.skip_field(src, cur, f.kind)!
+    Err(PqThriftMissingField("DictionaryPageHeader", 7, pqfault.in_footer(start)))
 
 // Where the next page's header begins.
 //
@@ -137,11 +231,11 @@ pub fn read_dictionary_header(src: Bytes, h: PqPageHeader) -> Result<PqDictionar
 // compressed size.  A reader that used the UNcompressed size here walks
 // off the chunk on the first compressed page.
 pub fn next_page_at(h: PqPageHeader) -> Int
-    todo("parquet-nv.pqpage.next_page_at")
+    h.payload_at + h.compressed_size
 
 // The span the page's compressed payload occupies.
 pub fn payload_span(h: PqPageHeader) -> arrowbuf.ArrowBuffer
-    todo("parquet-nv.pqpage.payload_span")
+    arrowbuf.buffer(h.payload_at, h.compressed_size)
 
 // Whether this page's level streams are inside the compressed payload.
 //
@@ -149,7 +243,9 @@ pub fn payload_span(h: PqPageHeader) -> arrowbuf.ArrowBuffer
 // whether a caller can count nulls without decompressing — which is
 // what predicate push-down over a chunk needs to know.
 pub fn levels_are_compressed(k: PqPageKind) -> Bool
-    todo("parquet-nv.pqpage.levels_are_compressed")
+    match k
+        PqDataPageV1 => true
+        _            => false
 
 // Whether a page's payload is compressed, given the chunk's codec.
 //
@@ -158,16 +254,21 @@ pub fn levels_are_compressed(k: PqPageKind) -> Bool
 // a chunk whose codec says ZSTD.  A reader that decompressed on the
 // chunk's codec alone produces a fault on a valid file.
 pub fn payload_is_compressed(h: PqPageHeader, d: PqDataPage, codec: PqCodec) -> Bool
-    todo("parquet-nv.pqpage.payload_is_compressed")
+    if codec == PqUncompressed
+        return false
+    match h.kind
+        PqDataPageV2 => d.is_compressed
+        _            => true
 
 // The span of a v2 page's UNcompressed level bytes, which sit before
 // the payload proper.
 pub fn v2_level_span(h: PqPageHeader, d: PqDataPage) -> arrowbuf.ArrowBuffer
-    todo("parquet-nv.pqpage.v2_level_span")
+    arrowbuf.buffer(h.payload_at, d.repetition_len + d.definition_len)
 
 // The span of a v2 page's values, after its level streams.
 pub fn v2_values_span(h: PqPageHeader, d: PqDataPage) -> arrowbuf.ArrowBuffer
-    todo("parquet-nv.pqpage.v2_values_span")
+    let levels = d.repetition_len + d.definition_len
+    arrowbuf.buffer(h.payload_at + levels, h.compressed_size - levels)
 
 // Whether a page's declared CRC matches its payload.
 //
@@ -176,18 +277,51 @@ pub fn v2_values_span(h: PqPageHeader, d: PqDataPage) -> arrowbuf.ArrowBuffer
 // caller that suspects a file runs this; a caller streaming a chunk
 // does not.
 pub fn crc_matches(src: Bytes, h: PqPageHeader) -> Bool
-    todo("parquet-nv.pqpage.crc_matches")
+    if not h.has_crc
+        return true
+    if h.payload_at < 0 or h.compressed_size < 0 or h.payload_at + h.compressed_size > bytes.len(src)
+        return false
+    let sum = flatecheck.crc32_of(bytes.slice(src, h.payload_at, h.payload_at + h.compressed_size))
+    sum == (h.crc & 4294967295)
 
 // Every way a page header contradicts its chunk — a value count past
 // the chunk's, a compressed size past the chunk's range, an encoding
 // the column's physical type does not allow, an uncompressed size past
 // a caller's budget.
 pub fn check_page(h: PqPageHeader, d: PqDataPage, c: PqColumn, limit: Int) -> [PqFault]
-    todo("parquet-nv.pqpage.check_page")
+    var out: [PqFault] = []
+    let here = pqfault.in_page(0 - 1, c.path, 0 - 1, h.payload_at)
+    if h.uncompressed_size > limit
+        list.push(out, PqPageTooLarge(h.uncompressed_size, limit, here))
+    if h.compressed_size < 0 or h.uncompressed_size < 0
+        list.push(out, PqValueCountWrong(0, h.compressed_size, here))
+    match h.kind
+        PqDictionaryPage => 0
+        PqIndexPage      => 0
+        _ =>
+            if d.num_values < 0
+                list.push(out, PqValueCountWrong(0, d.num_values, here))
+            let e = pqencode.effective_encoding(d.encoding, false)
+            if not pqencode.encoding_fits(e, c.physical)
+                list.push(out, PqEncodingUnsupported(pqencode.encoding_name(d.encoding), here))
+            if d.definition_len < 0 or d.repetition_len < 0
+                list.push(out, PqValueCountWrong(0, d.definition_len, here))
+            match h.kind
+                PqDataPageV2 =>
+                    if d.definition_len + d.repetition_len > h.compressed_size
+                        list.push(out, PqValueCountWrong(h.compressed_size, d.definition_len + d.repetition_len, here))
+                    if d.num_non_null > d.num_values
+                        list.push(out, PqValueCountWrong(d.num_values, d.num_non_null, here))
+                _ => 0
+    out
 
 // The kind's name, for a fault report.
 pub fn page_kind_name(k: PqPageKind) -> Str
-    todo("parquet-nv.pqpage.page_kind_name")
+    match k
+        PqDataPageV1     => "DATA_PAGE"
+        PqDataPageV2     => "DATA_PAGE_V2"
+        PqDictionaryPage => "DICTIONARY_PAGE"
+        PqIndexPage      => "INDEX_PAGE"
 
 // ── Writing ─────────────────────────────────────────────────────────
 
@@ -200,17 +334,59 @@ pub fn page_kind_name(k: PqPageKind) -> Str
 // it for a caller that knows its consumers.
 pub fn write_data_page_v1_header(d: PqDataPage, compressed_size: Int, uncompressed_size: Int,
                                  var dst: Cursor) -> Result<Int, PqFault>
-    todo("parquet-nv.pqpage.write_data_page_v1_header")
+    var scratch = bytes.cursor_le(bytes.zeros(header_bound(PqDataPageV1, d.has_stats)))
+    var w = pqthrift.writer()
+    w = pqmeta.w_i32(w, 1, 0, var scratch)!
+    w = pqmeta.w_i32(w, 2, uncompressed_size, var scratch)!
+    w = pqmeta.w_i32(w, 3, compressed_size, var scratch)!
+    let (a, _) = pqthrift.write_field(w, 5, PqThriftStruct, var scratch)!
+    w = pqmeta.w_i32(a, 1, d.num_values, var scratch)!
+    w = pqmeta.w_i32(w, 2, pqencode.encoding_code(d.encoding), var scratch)!
+    w = pqmeta.w_i32(w, 3, pqencode.encoding_code(d.definition_encoding), var scratch)!
+    w = pqmeta.w_i32(w, 4, pqencode.encoding_code(d.repetition_encoding), var scratch)!
+    if d.has_stats
+        w = pqmeta.write_stats_field(w, 5, d.stats, var scratch)!
+    let (b, _) = pqthrift.write_stop(w, var scratch)!
+    let (c, _) = pqthrift.write_stop(b, var scratch)!
+    emit(scratch, var dst)
 
 // A v2 data page header.
 pub fn write_data_page_v2_header(d: PqDataPage, compressed_size: Int, uncompressed_size: Int,
                                  var dst: Cursor) -> Result<Int, PqFault>
-    todo("parquet-nv.pqpage.write_data_page_v2_header")
+    var scratch = bytes.cursor_le(bytes.zeros(header_bound(PqDataPageV2, d.has_stats)))
+    var w = pqthrift.writer()
+    w = pqmeta.w_i32(w, 1, 3, var scratch)!
+    w = pqmeta.w_i32(w, 2, uncompressed_size, var scratch)!
+    w = pqmeta.w_i32(w, 3, compressed_size, var scratch)!
+    let (a, _) = pqthrift.write_field(w, 8, PqThriftStruct, var scratch)!
+    w = pqmeta.w_i32(a, 1, d.num_values, var scratch)!
+    w = pqmeta.w_i32(w, 2, d.num_values - d.num_non_null, var scratch)!
+    w = pqmeta.w_i32(w, 3, d.num_rows, var scratch)!
+    w = pqmeta.w_i32(w, 4, pqencode.encoding_code(d.encoding), var scratch)!
+    w = pqmeta.w_i32(w, 5, d.definition_len, var scratch)!
+    w = pqmeta.w_i32(w, 6, d.repetition_len, var scratch)!
+    w = pqmeta.w_bool(w, 7, d.is_compressed, var scratch)!
+    if d.has_stats
+        w = pqmeta.write_stats_field(w, 8, d.stats, var scratch)!
+    let (b, _) = pqthrift.write_stop(w, var scratch)!
+    let (c, _) = pqthrift.write_stop(b, var scratch)!
+    emit(scratch, var dst)
 
 // A dictionary page header.
 pub fn write_dictionary_header(h: PqDictionaryHeader, compressed_size: Int, uncompressed_size: Int,
                                var dst: Cursor) -> Result<Int, PqFault>
-    todo("parquet-nv.pqpage.write_dictionary_header")
+    var scratch = bytes.cursor_le(bytes.zeros(header_bound(PqDictionaryPage, false)))
+    var w = pqthrift.writer()
+    w = pqmeta.w_i32(w, 1, 2, var scratch)!
+    w = pqmeta.w_i32(w, 2, uncompressed_size, var scratch)!
+    w = pqmeta.w_i32(w, 3, compressed_size, var scratch)!
+    let (a, _) = pqthrift.write_field(w, 7, PqThriftStruct, var scratch)!
+    w = pqmeta.w_i32(a, 1, h.num_values, var scratch)!
+    w = pqmeta.w_i32(w, 2, pqencode.encoding_code(h.encoding), var scratch)!
+    w = pqmeta.w_bool(w, 3, h.is_sorted, var scratch)!
+    let (b, _) = pqthrift.write_stop(w, var scratch)!
+    let (c, _) = pqthrift.write_stop(b, var scratch)!
+    emit(scratch, var dst)
 
 // An upper bound on a page header's size.
 //
@@ -220,4 +396,131 @@ pub fn write_dictionary_header(h: PqDictionaryHeader, compressed_size: Int, unco
 // backfills.  The bound is what makes the second possible, and the
 // second is what keeps a `core` writer from allocating.
 pub fn header_bound(kind: PqPageKind, has_stats: Bool) -> Int
-    todo("parquet-nv.pqpage.header_bound")
+    let fixed = match kind
+        PqDataPageV1 => 48
+        PqDataPageV2 => 64
+        PqDictionaryPage => 40
+        PqIndexPage => 24
+    if has_stats
+        return fixed + 2 * (stats_cap() + 16) + 48
+    fixed
+
+
+// The most bytes of one bound a page header's statistics may carry.
+fn stats_cap() -> Int
+    1024
+
+fn kind_of_code(code: Int) -> Result<PqPageKind, PqFault>
+    match code
+        0 => Ok(PqDataPageV1)
+        1 => Ok(PqIndexPage)
+        2 => Ok(PqDictionaryPage)
+        3 => Ok(PqDataPageV2)
+        _ => Err(PqThriftBadType(code, pqfault.no_where()))
+
+// Copies the header built in `scratch` into the caller's cursor.
+fn emit(scratch: Cursor, var dst: Cursor) -> Result<Int, PqFault>
+    let n = scratch.pos()
+    let have = dst.remaining()
+    if n > have
+        return Err(PqWriteBufferTooSmall(n, have, pqfault.no_where()))
+    var s = scratch
+    dst.put_bytes(bytes.slice(s.finish(), 0, n))
+    Ok(n)
+
+fn read_v1_fields(src: Bytes, c0: PqThriftCursor) -> Result<(PqThriftCursor, PqDataPage), PqFault>
+    var cur = pqthrift.enter_struct(c0)
+    var n = 0
+    var enc = PqPlain
+    var denc = PqRle
+    var renc = PqRle
+    var st = pqmeta.no_stats()
+    var has = false
+    loop
+        let (after, f) = pqthrift.read_field(src, cur)!
+        cur = after
+        match f.kind
+            PqThriftStop => break
+            _            => 0
+        match f.id
+            1 =>
+                let (c2, v) = pqthrift.read_i32(src, cur)!
+                cur = c2
+                n = v
+            2 =>
+                let (c2, v) = pqthrift.read_i32(src, cur)!
+                cur = c2
+                enc = pqencode.encoding_of_code(v)!
+            3 =>
+                let (c2, v) = pqthrift.read_i32(src, cur)!
+                cur = c2
+                denc = pqencode.encoding_of_code(v)!
+            4 =>
+                let (c2, v) = pqthrift.read_i32(src, cur)!
+                cur = c2
+                renc = pqencode.encoding_of_code(v)!
+            5 =>
+                let (c2, s) = pqmeta.read_stats(src, cur)!
+                cur = c2
+                st = s
+                has = true
+            _ => cur = pqthrift.skip_field(src, cur, f.kind)!
+    let done = pqthrift.leave_struct(cur)!
+    Ok((done, PqDataPage { num_values: n, num_non_null: 0 - 1, num_rows: 0 - 1, encoding: enc,
+                           definition_encoding: denc, repetition_encoding: renc, definition_len: 0,
+                           repetition_len: 0, is_compressed: true, stats: st, has_stats: has }))
+
+fn read_v2_fields(src: Bytes, c0: PqThriftCursor) -> Result<(PqThriftCursor, PqDataPage), PqFault>
+    var cur = pqthrift.enter_struct(c0)
+    var n = 0
+    var nulls = 0
+    var rows = 0 - 1
+    var enc = PqPlain
+    var dlen = 0
+    var rlen = 0
+    var compressed = true
+    var st = pqmeta.no_stats()
+    var has = false
+    loop
+        let (after, f) = pqthrift.read_field(src, cur)!
+        cur = after
+        match f.kind
+            PqThriftStop => break
+            _            => 0
+        match f.id
+            1 =>
+                let (c2, v) = pqthrift.read_i32(src, cur)!
+                cur = c2
+                n = v
+            2 =>
+                let (c2, v) = pqthrift.read_i32(src, cur)!
+                cur = c2
+                nulls = v
+            3 =>
+                let (c2, v) = pqthrift.read_i32(src, cur)!
+                cur = c2
+                rows = v
+            4 =>
+                let (c2, v) = pqthrift.read_i32(src, cur)!
+                cur = c2
+                enc = pqencode.encoding_of_code(v)!
+            5 =>
+                let (c2, v) = pqthrift.read_i32(src, cur)!
+                cur = c2
+                dlen = v
+            6 =>
+                let (c2, v) = pqthrift.read_i32(src, cur)!
+                cur = c2
+                rlen = v
+            7 => compressed = pqthrift.read_bool(f)
+            8 =>
+                let (c2, s) = pqmeta.read_stats(src, cur)!
+                cur = c2
+                st = s
+                has = true
+            _ => cur = pqthrift.skip_field(src, cur, f.kind)!
+    let done = pqthrift.leave_struct(cur)!
+    Ok((done, PqDataPage { num_values: n, num_non_null: n - nulls, num_rows: rows, encoding: enc,
+                           definition_encoding: PqRle, repetition_encoding: PqRle,
+                           definition_len: dlen, repetition_len: rlen, is_compressed: compressed,
+                           stats: st, has_stats: has }))
