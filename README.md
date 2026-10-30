@@ -10,11 +10,13 @@ and its Thrift definition, with `parquet-mr` and `parquet-cpp` as the
 reference implementations. A decoded column becomes a value of
 [arrow-nv](https://novo-lang.org/packages/arrow-nv).
 
-**Status: NOT IMPLEMENTED — interface only.** Every function is declared
-with its full signature, but every body is a `todo()` that panics when
-called. The package is published so its design can be reviewed and
-depended on before it is implemented. Version 0.1.0 will be the first
-working release.
+The package performs no input or output. The reader returns the byte
+ranges it needs and the host that holds the file answers them; the writer
+fills a cursor the caller sized. It runs on the host tier only. A footer is
+a tree of values with a string per column path, so no claim is made for a
+device with no allocator. Version 0.1.0 reads files written by pyarrow 26.0.0
+and writes files pyarrow reads; the fixtures and the scripts that make them
+are under `tests/fixtures/`.
 
 ## What a Parquet file is made of
 
@@ -102,10 +104,7 @@ fn main() [io]
                 PqDone                   => println("nothing more is needed")
 ```
 
-Build and test with `novo pkg build` and `novo test`. Today `novo test`
-fails on purpose: every test reaches a
-`not implemented: parquet-nv.<module>.<fn>` panic. The tests are the
-specification the implementation will have to satisfy.
+Build and test with `novo pkg build` and `novo test`.
 
 ## What the package contains
 
@@ -117,7 +116,7 @@ specification the implementation will have to satisfy.
 | `pqlevel` | Definition and repetition levels: their bit width, reading them out of a page in both page versions, the record boundaries, and writing them. |
 | `pqencode` | The encodings: their codes and names, which fits which physical type, reading a value under each, and writing the three a first writer emits. |
 | `pqpage` | Page headers in both versions, the dictionary header, the spans a payload occupies, the checksum, and the header writers. |
-| `pqcomp` | Running the three compression codecs this build has, naming the ones it does not, refusing the abandoned one, and the hook for a codec the caller supplies. |
+| `pqcomp` | Running the four compression codecs this build has, naming the ones it does not, refusing the abandoned one, and the hook for a codec the caller supplies. |
 | `pqread` | The reader: a value that asks for byte ranges and is fed them, plus the projection, the row group and page selection, and three convenience drivers over a source the caller implements. |
 | `pqwrite` | Pages, chunks, row groups and a footer written into a cursor the caller sized, with the statistics helpers and the size bounds. |
 | `pqarrow` | The bridge: the type mapping both ways, levels to offsets and back, a chunk or a row group as an Arrow value, and the original Arrow schema a writer may have embedded. |
@@ -201,9 +200,9 @@ shape.
    a true answer only says the bounds do not rule it out. Missing or
    untrustworthy statistics answer true, because a filter that answered
    false on missing statistics would silently drop rows.
-   `pqmeta.stats_are_trustworthy` is the question to ask first, and
-   `created_by` is carried unparsed because several of the hazards
-   belong to particular writers.
+   `pqmeta.stats_are_trustworthy` is the question to ask first. It reads
+   `created_by` for one producer only: bounds on byte arrays from
+   `parquet-mr` before 1.8.2 are not trusted.
 
    | Hazard | What happens |
    | --- | --- |
@@ -237,16 +236,20 @@ shape.
     `pqwrite` builds the payload into a scratch buffer the caller
     supplies. `pqwrite.page_scratch_bound` says how large to make it.
     Nothing here allocates it.
-13. **No dictionary is built for you.** The caller supplies the
-    dictionary and the indices. Deciding what to intern is a decision
-    about the data. `pqwrite.dictionary_hint` is the arithmetic that
-    says whether it would have paid.
+13. **The page writers do not build a dictionary.** The caller of
+    `pqwrite` supplies the dictionary and the indices; deciding what to
+    intern is a decision about the data. `pqwrite.dictionary_hint` is
+    the arithmetic that says whether it would have paid.
+    `pqarrow.array_to_chunk` makes that decision for a byte-array
+    column, with the hint, and writes the dictionary page and the index
+    pages when it pays.
 14. **The writer emits version 1 data pages.** Every reader in existence
     reads them. Version 2 was specified in 2016 and is still refused by
     readers in production. Both versions are read.
-15. **The writer's default codec is Zstandard**, because Snappy is not
-    available here. Every reader since 2018 has Zstandard. One from
-    before that does not.
+15. **The writer emits `UNCOMPRESSED`, `GZIP`, `ZSTD` and `LZ4_RAW`.**
+    Snappy is not available here, so a caller who wants the widest
+    compatibility chooses `GZIP`. Every reader since 2018 has Zstandard.
+    One from before that does not.
 16. **The writer emits only unsigned-ordering statistics.** Writing the
     deprecated signed pair as well is how the hazard in rule 7 was
     created.
@@ -296,7 +299,7 @@ shape.
 - [flate-nv](https://novo-lang.org/packages/flate-nv),
   [zstd-nv](https://novo-lang.org/packages/zstd-nv) and
   [lz4-nv](https://novo-lang.org/packages/lz4-nv) run the three codecs
-  this build has. `PqCodecConfig` publishes how each one is configured,
+  this build has, with lz4-nv's block format for `LZ4_RAW`. `PqCodecConfig` publishes how each one is configured,
   because none of those decisions is visible from a decompressed page.
 - [dataframe-nv](https://novo-lang.org/packages/dataframe-nv) is the
   table shape a notebook works in, and Parquet is how one is usually
@@ -307,71 +310,42 @@ shape.
 ## Tests
 
 ```bash
-novo test tests/pqtype_tests.nv       #  9 tests: the schema, the levels and the type table
-novo test tests/pqread_tests.nv       # 10 tests: the request machine and the refusals
+novo test tests/pqtype_tests.nv       # the schema, the levels and the type table
+novo test tests/pqread_tests.nv       # the request machine and the refusals
+novo test tests/oracle_tests.nv       # files pyarrow wrote, read here
+novo test tests/written_tests.nv      # files written here, compared with the goldens
+bash tests/coverage.sh                # measured line coverage over src/
 ```
 
 The constants are the specification's own: the `PAR1` magic, the
 eight-byte tail, the decimal precision table, the fixed inner names of a
-three-level list, and the level arithmetic. `parquet-mr` and
-`parquet-cpp` are the reference implementations for the interface and
-for the producer-specific behaviours rule 7 describes.
+three-level list, and the level arithmetic.
 
-The suite asserts that the request sequence for a projection is the four
-steps above, that supplying the wrong range is refused as a fault in the
-host, that a maximum level of zero means no stream rather than an empty
-one, that a level's bit width follows the arithmetic in rule 5, that the
-two `RLE` layouts are two functions, and that a boolean is one bit.
-
-The tests compile today and fail at run, each on the
-`not implemented: parquet-nv.<module>.<fn>` panic that is its body. That
-is the expected state of an interface release. They turn green one at a
-time as bodies land.
+The oracle is pyarrow 26.0.0, an implementation that shares no code with
+this package. `tests/fixtures/make_fixtures.py` writes 25 small files with
+it, one per combination worth checking (the codecs `UNCOMPRESSED`, `GZIP`,
+`ZSTD` and `LZ4_RAW`; both data page versions; `PLAIN`, dictionary,
+`DELTA_BINARY_PACKED`, `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`,
+`BYTE_STREAM_SPLIT` and `RLE` pages; lists with nulls and empty lists;
+many pages and row groups; `INT96`), and beside each a text file that
+prints pyarrow's own view of the values. `tests/oracle_tests.nv` decodes
+every file here and compares the text. The other direction is
+`tests/written_tests.nv`, which writes files with this package, compares
+them byte for byte with the goldens committed under `tests/fixtures/`, and
+`tests/fixtures/check_written.py`, which opens each golden with pyarrow and
+compares what it reads, and the codec and encodings its footer reports,
+with the text the writer's test expected. Snappy and Brotli files are in
+the set to show they are refused as unavailable; a struct column and a map
+column are refused as not read here.
 
 ## Implementation status
 
-| Item | Implemented |
-| --- | --- |
-| `pqtype.PqPhysical`, `.PqRepetition`, `.PqConverted`, `.PqLogical`, `.PqTimeUnit` | declared |
-| `pqtype.PqSchemaElement`, `.PqColumn`, `.PqSchema` | declared |
-| `pqthrift.PqThriftType`, `.PqThriftCursor`, `.PqThriftField`, `.PqThriftList`, `.PqThriftWriter` | declared |
-| `pqmeta.PqCodec`, `.PqStats`, `.PqPageLocation`, `.PqColumnChunk`, `.PqRowGroup`, `.PqKeyValue`, `.PqFileMeta` | declared |
-| `pqlevel.PqLevels`, `pqencode.PqEncoding`, `.PqRleRun` | declared |
-| `pqpage.PqPageKind`, `.PqPageHeader`, `.PqDataPage`, `.PqDictionaryHeader` | declared |
-| `pqcomp.PqCodecConfig`, `.PqDecompressor`, `pqwrite.PqWriter`, `.PqPageBuf` | declared |
-| `pqread.PqPurpose`, `.PqRequest`, `.PqEvent`, `.PqStep`, `.PqReader`, `.PqSource` | declared |
-| `pqfault.PqWhere`, `.PqFaultKind`, `.PqFault` | declared |
-| `pqtype`'s schema constructors, flattening, leaves and level arithmetic | no |
-| `pqtype`'s projection, naming, annotation agreement and checks | no |
-| `pqthrift`'s field, integer, string, list and boolean readers | no |
-| `pqthrift`'s writer, varint, zigzag, binary and list header | no |
-| `pqmeta.magic`, `.tail_bytes`, `.footer_position`, `.read_footer` | no |
-| `pqmeta`'s row group, chunk and metadata accessors | no |
-| `pqmeta.stats_are_trustworthy`, `.may_contain`, `.may_overlap`, `.is_all_null`, `.bounds_of` | no |
-| `pqmeta`'s page index readers, `.pages_that_may_contain`, and the checks | no |
-| `pqlevel.bit_width`, `.stream_is_present`, `.levels_of_v1`, `.levels_of_v2` | no |
-| `pqlevel`'s accessors, `.record_starts`, `.record_count`, `.absent_at_depth`, `.check_levels` | no |
-| `pqlevel.flat_levels`, `.write_definitions`, `.write_repetitions`, `.level_bound` | no |
-| `pqencode`'s codes, names, `.effective_encoding` and `.encoding_fits` | no |
-| `pqencode`'s plain, run-length, delta and byte-stream-split readers | no |
-| `pqencode`'s four plain writers, two run-length writers and `.rle_bound` | no |
-| `pqpage`'s three header readers, the span helpers, the checksum and the checks | no |
-| `pqpage`'s three header writers and `.header_bound` | no |
-| `pqcomp`'s configuration, the decompressor hook, `.can_read`, `.unreadable_codecs` | no |
-| `pqcomp.decompress`, `.decompress_into`, `.compress_into`, `.compress_bound`, `.should_store_raw` | no |
-| `pqread.reader` and its six options | no |
-| `pqread.step`, `.supply`, `.supply_many`, `.footer_of` | no |
-| `pqread.pages_of`, `.dictionary_of`, `.read_page`, `.scratch_bound` | no |
-| `pqread.ranges_for`, `.coalesce`, `.projected_bytes` | no |
-| `pqread.read_row_group`, `.read_footer_from`, `.read_all` | no |
-| `pqwrite.writer`, the two metadata options, and the two size bounds | no |
-| `pqwrite`'s prologue, row group, five page writers, chunk close and `.finish` | no |
-| `pqwrite.int_stats`, `.float_stats`, `.bytes_stats`, `.dictionary_hint`, `.page_buf`, `.built_span` | no |
-| `pqarrow`'s type mapping in both directions, `.int96_is_lossy`, `.unmappable_columns` | no |
-| `pqarrow.levels_to_offsets`, `.offsets_to_levels` | no |
-| `pqarrow.chunk_to_array`, `.row_group_to_batch`, `.array_to_chunk`, `.batch_to_row_group`, `.batch_body_bound` | no |
-| `pqarrow`'s four embedded-schema functions | no |
-| `pqfault`'s variants, its four location constructors and its five questions | no |
+Every function in the interface has a body. Two limits are in the code
+and not in the interface. A decoded column is a flat column or a list of
+one level of repetition; a struct or a map column, and a list inside a
+list, are refused by name with `PqEncodingUnsupported`. A struct's
+validity is not kept: a leaf under an optional group is null wherever
+any ancestor is.
 
 ## Licence
 

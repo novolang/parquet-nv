@@ -178,7 +178,7 @@ fn test_plain_dictionary_means_two_different_things() [io]
     test.case("on a DATA page it is the deprecated name for RLE_DICTIONARY")
     match pqencode.effective_encoding(PqPlainDictionary, false)
         PqRleDictionary => test.assert(true)
-        _     => test.assert(false)
+        _               => test.assert(false)
     test.assert(pqencode.is_dictionary_encoding(PqPlainDictionary, false))
 
     test.case("on a DICTIONARY page it means the values are PLAIN")

@@ -5,6 +5,27 @@ All notable changes to parquet-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
+## 0.1.0 — 2026-10-29
+
+The first release with bodies.  Every function declared in 0.0.x is implemented, and every one is checked against pyarrow 26.0.0 in both directions: files pyarrow wrote read back here, and files written here read back in pyarrow, across `UNCOMPRESSED`, `GZIP`, `ZSTD` and `LZ4_RAW`, both data page versions, and the `PLAIN`, dictionary, `DELTA_BINARY_PACKED`, `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`, `BYTE_STREAM_SPLIT` and `RLE` encodings.  The dependencies move to flate-nv, zstd-nv and lz4-nv `^0.1.0`.  The package needs Novo 0.21.1 or later and, until flate-nv publishes a release that renames its private `Cursor` struct, a closure without flate-nv 0.1.0 (see the filing `bugs/pkg/a-dependency-that-declares-a-private-cursor-struct-removes-std-bytes-cursor-from-every-package-beside-it.md`).
+
+Breaking changes to the interface, each one made because a signature could not be implemented as it stood:
+
+- `PqStats` gains a `body: Bytes` field.  The four bound spans index it, so a decoded footer's statistics outlive the footer and a writer's statistics have bytes to point at.
+- `PqColumn` gains `repeated_at: [Int]`, the definition level at which an element of each repeated ancestor exists, which `levels_to_offsets` needs and the column did not record.
+- `PqWriter` gains `current` and `current_open`, the chunk being built, whose offsets and sizes grow with each page.
+- `PqReader` gains `phase`, `meta`, `queue`, `queue_rg` and `queue_path`, the state the request machine carries between `supply` calls.
+- `PqEncoding` gains `PqRleDictionary` (code 8).  `effective_encoding(PqPlainDictionary, false)` answers it, as the documentation said it would answer RLE_DICTIONARY.
+- `PqFault` gains `PqCodecFailed` (a codec refused its payload) and `PqArrowRefused` (arrow-nv refused an array).  `PqRangeMismatch` is an incomplete fault, not a corrupt one: asking again is the cure.
+- `writable_codecs` includes `LZ4_RAW`, and `writable_encodings` is `PLAIN`, `RLE_DICTIONARY` and `RLE`.
+- `stats_are_trustworthy` is false when no bound is present.
+
+Added: `pqthrift.begin_struct`, `pqmeta.write_footer`, `.footer_size_bound`, `.codec_code`, `.read_stats`, `.write_stats_field`, `.with_bounds`, `.with_bounds_exact`, `.with_bounds_partial`, `pqcomp.decompress_with`, `.compress_with` (the configuration as an argument), `pqread.open_page`, `.page_payload`, `.empty_meta`, `pqlevel.levels_end`, `pqencode.run_values`.
+
+Read from real files: a chunk with no data page may carry data offset 0 beside a real dictionary offset, and an empty list may carry element type 0.
+
+Limits: a decoded column is a flat column or a list of one level of repetition.  A struct or a map column, and a list inside a list, are refused with `PqEncodingUnsupported`; a leaf under an optional group is null wherever any ancestor is.  Snappy, Brotli, LZO and the older `LZ4` codec are named as unavailable unless the caller supplies a decompressor.
+
 ## 0.0.4 — 2026-10-25
 
 A call that passes a variable to a `var` parameter now writes the `var` marker, which the 0.21.1 compiler asks for (E2050).  The package needs Novo 0.21.1 or later.  A file that names a sibling module's type, function or constant now has the `use` line for that module (E2033, E2003).  No signature and no behaviour changed.

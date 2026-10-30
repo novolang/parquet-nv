@@ -134,7 +134,8 @@ pub fn read_header(src: Bytes, at: Int) -> Result<PqPageHeader, PqFault>
         let (after, f) = pqthrift.read_field(src, cur)!
         cur = after
         match f.kind
-            PqThriftStop => break
+            PqThriftStop =>
+                break
             _            => 0
         match f.id
             1 =>
@@ -154,12 +155,13 @@ pub fn read_header(src: Bytes, at: Int) -> Result<PqPageHeader, PqFault>
                 cur = c2
                 crc = v
                 has_crc = true
-            _ => cur = pqthrift.skip_field(src, cur, f.kind)!
+            _ =>
+                cur = pqthrift.skip_field(src, cur, f.kind)!
     if code < 0
         return Err(PqThriftMissingField("PageHeader", 1, pqfault.in_footer(cur.at)))
     let kind = kind_of_code(code)!
     if unc < 0 or comp < 0
-        return Err(PqThriftLengthPastEnd(if unc < 0 then unc else comp, 0, pqfault.in_footer(cur.at)))
+        return Err(PqThriftLengthPastEnd((if unc < 0 then unc else comp), 0, pqfault.in_footer(cur.at)))
     Ok(PqPageHeader { kind: kind, compressed_size: comp, uncompressed_size: unc, crc: crc,
                       has_crc: has_crc, payload_at: cur.at, header_len: cur.at - at })
 
@@ -178,7 +180,8 @@ pub fn read_data_page(src: Bytes, h: PqPageHeader) -> Result<PqDataPage, PqFault
         let (after, f) = pqthrift.read_field(src, cur)!
         cur = after
         match f.kind
-            PqThriftStop => break
+            PqThriftStop =>
+                break
             _            => 0
         if f.id == wanted
             if wanted == 5
@@ -197,7 +200,8 @@ pub fn read_dictionary_header(src: Bytes, h: PqPageHeader) -> Result<PqDictionar
         let (after, f) = pqthrift.read_field(src, cur)!
         cur = after
         match f.kind
-            PqThriftStop => break
+            PqThriftStop =>
+                break
             _            => 0
         if f.id == 7
             cur = pqthrift.enter_struct(cur)
@@ -208,7 +212,8 @@ pub fn read_dictionary_header(src: Bytes, h: PqPageHeader) -> Result<PqDictionar
                 let (a2, g) = pqthrift.read_field(src, cur)!
                 cur = a2
                 match g.kind
-                    PqThriftStop => break
+                    PqThriftStop =>
+                        break
                     _            => 0
                 match g.id
                     1 =>
@@ -219,8 +224,10 @@ pub fn read_dictionary_header(src: Bytes, h: PqPageHeader) -> Result<PqDictionar
                         let (c2, v) = pqthrift.read_i32(src, cur)!
                         cur = c2
                         enc = pqencode.encoding_of_code(v)!
-                    3 => sorted = pqthrift.read_bool(g)
-                    _ => cur = pqthrift.skip_field(src, cur, g.kind)!
+                    3 =>
+                        sorted = pqthrift.read_bool(g)
+                    _ =>
+                        cur = pqthrift.skip_field(src, cur, g.kind)!
             return Ok(PqDictionaryHeader { num_values: n, encoding: enc, is_sorted: sorted })
         cur = pqthrift.skip_field(src, cur, f.kind)!
     Err(PqThriftMissingField("DictionaryPageHeader", 7, pqfault.in_footer(start)))
@@ -298,7 +305,7 @@ pub fn check_page(h: PqPageHeader, d: PqDataPage, c: PqColumn, limit: Int) -> [P
     match h.kind
         PqDictionaryPage => 0
         PqIndexPage      => 0
-        _ =>
+        _                =>
             if d.num_values < 0
                 list.push(out, PqValueCountWrong(0, d.num_values, here))
             let e = pqencode.effective_encoding(d.encoding, false)
@@ -309,10 +316,11 @@ pub fn check_page(h: PqPageHeader, d: PqDataPage, c: PqColumn, limit: Int) -> [P
             match h.kind
                 PqDataPageV2 =>
                     if d.definition_len + d.repetition_len > h.compressed_size
-                        list.push(out, PqValueCountWrong(h.compressed_size, d.definition_len + d.repetition_len, here))
+                        list.push(out,
+                            PqValueCountWrong(h.compressed_size, d.definition_len + d.repetition_len, here))
                     if d.num_non_null > d.num_values
                         list.push(out, PqValueCountWrong(d.num_values, d.num_non_null, here))
-                _ => 0
+                _            => 0
     out
 
 // The kind's name, for a fault report.
@@ -397,14 +405,13 @@ pub fn write_dictionary_header(h: PqDictionaryHeader, compressed_size: Int, unco
 // second is what keeps a `core` writer from allocating.
 pub fn header_bound(kind: PqPageKind, has_stats: Bool) -> Int
     let fixed = match kind
-        PqDataPageV1 => 48
-        PqDataPageV2 => 64
+        PqDataPageV1     => 48
+        PqDataPageV2     => 64
         PqDictionaryPage => 40
-        PqIndexPage => 24
+        PqIndexPage      => 24
     if has_stats
         return fixed + 2 * (stats_cap() + 16) + 48
     fixed
-
 
 // The most bytes of one bound a page header's statistics may carry.
 fn stats_cap() -> Int
@@ -440,7 +447,8 @@ fn read_v1_fields(src: Bytes, c0: PqThriftCursor) -> Result<(PqThriftCursor, PqD
         let (after, f) = pqthrift.read_field(src, cur)!
         cur = after
         match f.kind
-            PqThriftStop => break
+            PqThriftStop =>
+                break
             _            => 0
         match f.id
             1 =>
@@ -464,7 +472,8 @@ fn read_v1_fields(src: Bytes, c0: PqThriftCursor) -> Result<(PqThriftCursor, PqD
                 cur = c2
                 st = s
                 has = true
-            _ => cur = pqthrift.skip_field(src, cur, f.kind)!
+            _ =>
+                cur = pqthrift.skip_field(src, cur, f.kind)!
     let done = pqthrift.leave_struct(cur)!
     Ok((done, PqDataPage { num_values: n, num_non_null: 0 - 1, num_rows: 0 - 1, encoding: enc,
                            definition_encoding: denc, repetition_encoding: renc, definition_len: 0,
@@ -485,7 +494,8 @@ fn read_v2_fields(src: Bytes, c0: PqThriftCursor) -> Result<(PqThriftCursor, PqD
         let (after, f) = pqthrift.read_field(src, cur)!
         cur = after
         match f.kind
-            PqThriftStop => break
+            PqThriftStop =>
+                break
             _            => 0
         match f.id
             1 =>
@@ -512,13 +522,15 @@ fn read_v2_fields(src: Bytes, c0: PqThriftCursor) -> Result<(PqThriftCursor, PqD
                 let (c2, v) = pqthrift.read_i32(src, cur)!
                 cur = c2
                 rlen = v
-            7 => compressed = pqthrift.read_bool(f)
+            7 =>
+                compressed = pqthrift.read_bool(f)
             8 =>
                 let (c2, s) = pqmeta.read_stats(src, cur)!
                 cur = c2
                 st = s
                 has = true
-            _ => cur = pqthrift.skip_field(src, cur, f.kind)!
+            _ =>
+                cur = pqthrift.skip_field(src, cur, f.kind)!
     let done = pqthrift.leave_struct(cur)!
     Ok((done, PqDataPage { num_values: n, num_non_null: n - nulls, num_rows: rows, encoding: enc,
                            definition_encoding: PqRle, repetition_encoding: PqRle,

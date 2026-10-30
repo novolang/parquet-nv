@@ -237,11 +237,11 @@ pub fn supply(r: PqReader, at: Int, body: Bytes) -> Result<PqStep, PqFault>
             if bytes.len(body) < want_len
                 return Err(PqRangeShort(want_len, bytes.len(body), pqfault.in_footer(at)))
             match why
-                PqForFooter => supply_footer(r, body, want_len)
-                PqForPageIndex => supply_index(r, body, want_len)
+                PqForFooter                => supply_footer(r, body, want_len)
+                PqForPageIndex             => supply_index(r, body, want_len)
                 PqForColumnChunk(rg, path) => supplied_chunk(r, rg, path, at, want_len)
-                PqForPage(rg, path, page) => supplied_page(r, rg, path, page, at, want_len)
-        _ => Err(PqRangeMismatch(0 - 1, at, pqfault.in_footer(at)))
+                PqForPage(rg, path, page)  => supplied_page(r, rg, path, page, at, want_len)
+        _                                   => Err(PqRangeMismatch(0 - 1, at, pqfault.in_footer(at)))
 
 // Answer several requests at once.
 //
@@ -307,11 +307,14 @@ pub fn dictionary_of(body: Bytes, body_at: Int, c: PqColumnChunk, col: PqColumn,
     let h = pqpage.read_header(body, at)!
     match h.kind
         PqDictionaryPage => 0
-        _ => return Err(PqDictionaryMissing(pqfault.in_chunk(0 - 1, c.path, c.dictionary_page_offset)))
+        _                =>
+            return Err(PqDictionaryMissing(pqfault.in_chunk(0 - 1, c.path, c.dictionary_page_offset)))
     let dh = pqpage.read_dictionary_header(body, h)!
     match pqencode.effective_encoding(dh.encoding, true)
         PqPlain => 0
-        other => return Err(PqEncodingUnsupported(pqencode.encoding_name(other), pqfault.in_chunk(0 - 1, c.path, c.dictionary_page_offset)))
+        other   =>
+            return Err(PqEncodingUnsupported(pqencode.encoding_name(other),
+                pqfault.in_chunk(0 - 1, c.path, c.dictionary_page_offset)))
     let page = decompressed(body, h, c.codec, supplied, cfg, dst.remaining())!
     let base = dst.pos()
     dst.put_bytes(page)
@@ -471,8 +474,9 @@ pub fn read_all<S: PqSource[e]>(src: S, r: PqReader) -> Result<[PqEvent], PqFaul
     loop
         let s = step(cur)!
         match s.request
-            PqDone => return Ok(events)
-            PqWantTail(n) =>
+            PqDone                  =>
+                return Ok(events)
+            PqWantTail(n)           =>
                 let at = cur.file_len - n
                 let body = fetch(src, at, n)!
                 let next = supply(cur, at, body)!
@@ -494,9 +498,9 @@ pub fn read_all<S: PqSource[e]>(src: S, r: PqReader) -> Result<[PqEvent], PqFaul
                 for e in next.events
                     list.push(events, e)
 
-
 // ── the reader's state machine ──────────────────────────────────────
 
+// A footer with nothing in it, the state of a reader that has not seen one.
 pub fn empty_meta() -> PqFileMeta
     PqFileMeta { version: 0, schema: PqSchema { root: pqtype.group("schema", PqRequired, []), columns: [] },
                  num_rows: 0, row_groups: [], key_value_metadata: [], created_by: "" }
@@ -541,7 +545,8 @@ fn supply_footer(r: PqReader, body: Bytes, len: Int) -> Result<PqStep, PqFault>
                     list.push(events, PqCodecMissing(name))
             else
                 if r.use_page_index and c.offset_index_offset >= 0
-                    list.push(queue, PqWantRange(c.offset_index_offset, c.offset_index_length, PqForPageIndex))
+                    list.push(queue,
+                        PqWantRange(c.offset_index_offset, c.offset_index_length, PqForPageIndex))
                 else
                     let range = pqmeta.chunk_range(c)
                     list.push(queue, PqWantRange(range.start, range.len, PqForColumnChunk(gi, col.path)))
@@ -553,21 +558,22 @@ fn supply_footer(r: PqReader, body: Bytes, len: Int) -> Result<PqStep, PqFault>
 // The offset index of one chunk is in hand: its pages become requests.
 fn supply_index(r: PqReader, body: Bytes, len: Int) -> Result<PqStep, PqFault>
     let rg = r.queue_rg[0]
-    let path = r.queue_path[0]
-    let c = pqmeta.chunk_of(pqmeta.row_group(r.meta, rg)!, path)!
+    let owner = r.queue_path[0]
+    let c = pqmeta.chunk_of(pqmeta.row_group(r.meta, rg)!, owner)!
     let locations = pqmeta.read_offset_index(body, 0, len)!
     var queue: [PqRequest] = []
     var rgs: [Int] = []
     var paths: [Str] = []
     if c.dictionary_page_offset >= 0 and list.len(locations) > 0
         list.push(queue, PqWantRange(c.dictionary_page_offset, locations[0].offset - c.dictionary_page_offset,
-                                     PqForPage(rg, path, 0 - 1)))
+                                     PqForPage(rg, owner, 0 - 1)))
         list.push(rgs, rg)
-        list.push(paths, path)
+        list.push(paths, owner)
     for i in 0..list.len(locations)
-        list.push(queue, PqWantRange(locations[i].offset, locations[i].compressed_page_size, PqForPage(rg, path, i)))
+        list.push(queue,
+            PqWantRange(locations[i].offset, locations[i].compressed_page_size, PqForPage(rg, owner, i)))
         list.push(rgs, rg)
-        list.push(paths, path)
+        list.push(paths, owner)
     for k in 1..list.len(r.queue)
         list.push(queue, r.queue[k])
         list.push(rgs, r.queue_rg[k])
@@ -579,9 +585,12 @@ fn supplied_chunk(r: PqReader, rg: Int, path: Str, at: Int, len: Int) -> Result<
     let next = popped(r)
     Ok(PqStep { reader: next, request: next_request(next), events: [PqChunkReady(rg, path, at, len)] })
 
-fn supplied_page(r: PqReader, rg: Int, path: Str, page: Int, at: Int, len: Int) -> Result<PqStep, PqFault>
+fn supplied_page(r: PqReader, rg: Int, path: Str, page: Int, at: Int,
+                 len: Int) -> Result<PqStep, PqFault>
     let next = popped(r)
-    Ok(PqStep { reader: next, request: next_request(next), events: [PqPageReady(rg, path, page, at, len)] })
+    Ok(PqStep { reader: next,
+        request: next_request(next),
+        events: [PqPageReady(rg, path, page, at, len)] })
 
 fn popped(r: PqReader) -> PqReader
     let n = list.len(r.queue)
@@ -645,7 +654,7 @@ pub fn open_page(body: Bytes, h: PqPageHeader, d: PqDataPage, c: PqColumnChunk, 
             let page = bytes.concat([raw_levels, values])
             let l = pqlevel.levels_of_v2(page, 0, d.definition_len, d.repetition_len, col, d.num_values)!
             Ok((page, l, arrowbuf.buffer(levels_len, bytes.len(page) - levels_len)))
-        _ =>
+        _            =>
             let page = decompressed(body, h, c.codec, supplied, cfg, limit)!
             let l = pqlevel.levels_of_v1(page, 0, col, d.num_values)!
             let at = pqlevel.levels_end(l, 0)
@@ -658,15 +667,17 @@ fn shifted(l: PqLevels, by: Int) -> PqLevels
                max_definition: l.max_definition, max_repetition: l.max_repetition, count: l.count }
 
 // The spans of a PLAIN dictionary's entries, `base` added to each start.
-fn dictionary_spans(page: Bytes, n: Int, col: PqColumn, base: Int) -> Result<[arrowbuf.ArrowBuffer], PqFault>
+fn dictionary_spans(page: Bytes, n: Int, col: PqColumn,
+                    base: Int) -> Result<[arrowbuf.ArrowBuffer], PqFault>
     let whole = arrowbuf.buffer(0, bytes.len(page))
     var out: [arrowbuf.ArrowBuffer] = []
     match col.physical
         PqByteArray =>
             for s in pqencode.plain_byte_array_spans(page, whole, n)!
                 list.push(out, arrowbuf.buffer(s.start + base, s.len))
-        PqBoolean => return Err(PqEncodingUnsupported("dictionary of BOOLEAN", pqfault.no_where()))
-        other =>
+        PqBoolean   =>
+            return Err(PqEncodingUnsupported("dictionary of BOOLEAN", pqfault.no_where()))
+        other       =>
             let w = if other == PqFixedLenByteArray
                 col.type_length
             else

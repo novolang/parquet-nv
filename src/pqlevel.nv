@@ -226,7 +226,7 @@ pub fn is_empty_list_level(c: PqColumn, path: [PqSchemaElement], level: Int) -> 
     var seen = 0
     for e in path
         match e.repetition
-            PqRequired => seen = seen
+            PqRequired => 0
             PqOptional =>
                 if seen == level
                     return false
@@ -295,7 +295,6 @@ pub fn level_bound(count: Int, max_level: Int) -> Int
     if max_level <= 0
         return 0
     4 + pqencode.rle_bound(count, bit_width(max_level))
-
 
 // Where a page's values begin once its v1 level streams are skipped,
 // given where the streams began.

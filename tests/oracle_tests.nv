@@ -12,13 +12,11 @@ use std.test
 use std.list
 use std.str
 use pqmeta
-use pqread
 use pqarrow
 use pqcomp
 use pqfault
 use arrowcol
 use arrowtype
-use arrowbuf
 
 fn a_config() -> PqCodecConfig
     pqcomp.default_config()
@@ -26,25 +24,29 @@ fn a_config() -> PqCodecConfig
 // One value of a column as the text make_fixtures.py prints it.
 fn cell(body: Bytes, a: arrowcol.ArrowArray, i: Int) -> Str
     match arrowcol.is_null(body, a, i)
-        Ok(true)  => return "null"
-        _         => 0
+        Ok(true) =>
+            return "null"
+        _        => 0
     match a.data_type
-        ArrowNull => "null"
-        ArrowBool =>
+        ArrowNull               => "null"
+        ArrowBool               =>
             match arrowcol.bool_at(body, a, i)
-                Ok(b)  => if b then "1" else "0"
+                Ok(b)  => if b
+                    "1"
+                else
+                    "0"
                 Err(_) => "ERR"
-        ArrowFloat32 => float_cell(body, a, i)
-        ArrowFloat64 => float_cell(body, a, i)
-        ArrowFloat16 => float_cell(body, a, i)
-        ArrowUtf8 => span_cell(body, a, i)
-        ArrowBinary => span_cell(body, a, i)
+        ArrowFloat32            => float_cell(body, a, i)
+        ArrowFloat64            => float_cell(body, a, i)
+        ArrowFloat16            => float_cell(body, a, i)
+        ArrowUtf8               => span_cell(body, a, i)
+        ArrowBinary             => span_cell(body, a, i)
         ArrowFixedSizeBinary(_) => span_cell(body, a, i)
-        ArrowDecimal128(_, _) =>
+        ArrowDecimal128(_, _)   =>
             match arrowcol.decimal_bytes_at(body, a, i)
                 Ok(s)  => bytes.to_hex(bytes.slice(body, s.start, s.start + s.len))
                 Err(_) => "ERR"
-        ArrowList =>
+        ArrowList               =>
             match arrowcol.list_at(body, a, i)
                 Err(_)  => "ERR"
                 Ok(sub) =>
@@ -52,7 +54,7 @@ fn cell(body: Bytes, a: arrowcol.ArrowArray, i: Int) -> Str
                     for j in 0..sub.length
                         list.push(parts, cell(body, sub, j))
                     "[" + str.join(parts, ";") + "]"
-        _ =>
+        _                       =>
             match arrowcol.int_at(body, a, i)
                 Ok(v)  => str.from_int(v)
                 Err(_) => "ERR"

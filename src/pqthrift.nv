@@ -112,7 +112,8 @@ pub fn read_field(src: Bytes, c: PqThriftCursor) -> Result<(PqThriftCursor, PqTh
         return Err(past_end(c.at, 1))
     let b = byte_of(src, c.at)
     if b == 0
-        return Ok((moved(c, c.at + 1, c.last_field_id), PqThriftField { id: c.last_field_id, kind: PqThriftStop, at: c.at + 1, bool_value: false }))
+        return Ok((moved(c, c.at + 1, c.last_field_id),
+            PqThriftField { id: c.last_field_id, kind: PqThriftStop, at: c.at + 1, bool_value: false }))
     let kind = type_of_code(b & 15)!
     let delta = b >> 4
     var id = c.last_field_id + delta
@@ -121,7 +122,8 @@ pub fn read_field(src: Bytes, c: PqThriftCursor) -> Result<(PqThriftCursor, PqTh
         let (value, next) = raw_varint(src, after)!
         id = unzig(value)
         after = next
-    Ok((moved(c, after, id), PqThriftField { id: id, kind: kind, at: after, bool_value: kind == PqThriftBoolTrue }))
+    Ok((moved(c, after, id),
+        PqThriftField { id: id, kind: kind, at: after, bool_value: kind == PqThriftBoolTrue }))
 
 // Enter a nested struct: push the current field id and start a new
 // delta chain.
@@ -178,10 +180,10 @@ pub fn read_i64(src: Bytes, c: PqThriftCursor) -> Result<(PqThriftCursor, Int), 
 pub fn read_double(src: Bytes, c: PqThriftCursor) -> Result<(PqThriftCursor, Float), PqFault>
     if c.at + 8 > bytes.len(src)
         return Err(past_end(c.at, 8))
-    var bits = 0
+    var width_bits = 0
     for k in 0..8
-        bits = bits | (byte_of(src, c.at + k) << (8 * k))
-    Ok((moved(c, c.at + 8, c.last_field_id), float.from_bits(bits)))
+        width_bits = width_bits | (byte_of(src, c.at + k) << (8 * k))
+    Ok((moved(c, c.at + 8, c.last_field_id), float.from_bits(width_bits)))
 
 // A binary field, as a SPAN into the caller's bytes.
 //
@@ -309,8 +311,9 @@ pub fn write_field(w: PqThriftWriter, id: Int, kind: PqThriftType,
         put_varint(var dst, zig(id))
     var next = PqThriftWriter { written: w.written + want, last_field_id: id, stack: w.stack }
     match kind
-        PqThriftStruct => next = begin_struct(next)
-        _              => next = next
+        PqThriftStruct =>
+            next = begin_struct(next)
+        _              => 0
     Ok((next, want))
 
 // The stop byte, and the parent's field id restored.
@@ -322,7 +325,10 @@ pub fn write_stop(w: PqThriftWriter, var dst: Cursor) -> Result<(PqThriftWriter,
     let n = list.len(w.stack)
     if n == 0
         return Ok((PqThriftWriter { written: w.written + 1, last_field_id: 0, stack: [] }, 1))
-    Ok((PqThriftWriter { written: w.written + 1, last_field_id: w.stack[n - 1], stack: w.stack[0:n - 1] }, 1))
+    Ok((PqThriftWriter { written: w.written + 1,
+        last_field_id: w.stack[n - 1],
+        stack: w.stack[0:n - 1] },
+    1))
 
 // An unsigned varint.
 pub fn write_varint(value: Int, var dst: Cursor) -> Result<Int, PqFault>
@@ -380,7 +386,6 @@ pub fn varint_len(value: Int) -> Int
 // How many bytes the zigzag encoding of this value takes.
 pub fn zigzag_len(value: Int) -> Int
     varint_len(zig(value))
-
 
 // A writer inside a new struct: the parent's field id is saved and the
 // delta chain starts again at zero.  `write_field` does this for a
@@ -451,7 +456,8 @@ fn code_of(t: PqThriftType) -> Int
 
 // A value of this type stepped over.  `depth` bounds the nesting a
 // hostile footer can ask for.
-fn skip_value(src: Bytes, c: PqThriftCursor, kind: PqThriftType, depth: Int) -> Result<PqThriftCursor, PqFault>
+fn skip_value(src: Bytes, c: PqThriftCursor, kind: PqThriftType,
+              depth: Int) -> Result<PqThriftCursor, PqFault>
     if depth > 64
         return Err(PqThriftBadType(12, pqfault.in_footer(c.at)))
     match kind
@@ -489,7 +495,8 @@ fn skip_collection(src: Bytes, c: PqThriftCursor, depth: Int) -> Result<PqThrift
 
 // A list or map element.  A boolean element has a payload byte, which a
 // boolean field does not.
-fn skip_element(src: Bytes, c: PqThriftCursor, kind: PqThriftType, depth: Int) -> Result<PqThriftCursor, PqFault>
+fn skip_element(src: Bytes, c: PqThriftCursor, kind: PqThriftType,
+                depth: Int) -> Result<PqThriftCursor, PqFault>
     match kind
         PqThriftBoolTrue  => skip_bytes(src, c, 1)
         PqThriftBoolFalse => skip_bytes(src, c, 1)
@@ -516,5 +523,7 @@ fn skip_struct(src: Bytes, c: PqThriftCursor, depth: Int) -> Result<PqThriftCurs
     loop
         let (after, f) = read_field(src, cur)!
         match f.kind
-            PqThriftStop => return leave_struct(after)
-            _            => cur = skip_value(src, after, f.kind, depth + 1)!
+            PqThriftStop =>
+                return leave_struct(after)
+            _            =>
+                cur = skip_value(src, after, f.kind, depth + 1)!

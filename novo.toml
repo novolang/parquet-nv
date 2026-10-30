@@ -1,15 +1,10 @@
 [package]
 name        = "parquet-nv"
-version     = "0.0.4"
-description = "The Apache Parquet file format over arrow-nv: the footer and its thrift-compact subset, row groups, column chunks, pages with every encoding, definition and repetition levels for nested data, statistics, and page compression through the published codecs.  The reader ASKS for byte ranges and the host answers them, so a projection never reads the columns it did not name.  Interface only — every body is a todo()."
+version     = "0.1.0"
+description = "The Apache Parquet file format over arrow-nv: the footer and its thrift-compact subset, row groups, column chunks, pages with every encoding, definition and repetition levels for nested data, statistics, and page compression through the published codecs.  The reader ASKS for byte ranges and the host answers them, so a projection never reads the columns it did not name."
 license     = "Apache-2.0"
 
-# An INTERFACE release: every `pub fn` body is a `todo()`, so the
-# signatures and the effect rows are published and nothing is
-# implemented.  `novo pkg publish` recognises the shape and requires
-# both the draft stability and the 0.0.x version; the first
-# implementation is the 0.1.0 published over it.
-stability   = "draft"
+stability   = "experimental"
 
 # `core`.  Parquet is arithmetic over bytes: the reader is a state
 # machine that ANSWERS with the byte ranges it wants next and the host
@@ -50,10 +45,6 @@ novo        = ">= 0.21.1"
 # a body the caller owns, and the type mapping is a published function
 # rather than a table in a comment.  `core`, so `dep-layer` holds.
 #
-# A SIBLING PATH DEPENDENCY while both are staged in this tree.  A
-# published package depends on published packages, so this becomes
-# `arrow-nv = "^0.0.1"` before the first publish — which `novo pkg
-# publish` refuses to do for us, by design, and says so at this line.
 arrow-nv = "^0.1.0"
 
 # flate-nv, FOR THE `GZIP` PAGE COMPRESSION.

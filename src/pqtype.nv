@@ -262,7 +262,8 @@ pub fn flatten_schema(s: PqSchema) -> ([PqSchemaElement], [Int])
 // every column as its neighbour.
 pub fn leaves(root: PqSchemaElement) -> Result<[PqColumn], PqFault>
     match root.repetition
-        PqRepeated => return Err(PqBadRepetition(root.name, pqfault.in_footer(0 - 1)))
+        PqRepeated =>
+            return Err(PqBadRepetition(root.name, pqfault.in_footer(0 - 1)))
         _          => 0
     var out: [PqColumn] = []
     for child in root.children
@@ -279,8 +280,10 @@ pub fn max_definition_level(path: [PqSchemaElement]) -> Int
     var n = 0
     for e in path
         match e.repetition
-            PqRequired => n = n
-            _          => n = n + 1
+            PqRequired =>
+                n = n
+            _          =>
+                n = n + 1
     n
 
 // The maximum repetition level on the path to a leaf.
@@ -292,8 +295,10 @@ pub fn max_repetition_level(path: [PqSchemaElement]) -> Int
     var n = 0
     for e in path
         match e.repetition
-            PqRepeated => n = n + 1
-            _          => n = n
+            PqRepeated =>
+                n = n + 1
+            _          =>
+                n = n
     n
 
 // The column with this dotted path, or a fault naming it.
@@ -339,13 +344,13 @@ pub fn project(s: PqSchema, paths: [Str]) -> Result<[PqColumn], PqFault>
 // reason this does not answer "bytes" for it.
 pub fn fixed_width_bytes(physical: PqPhysical, type_length: Int) -> Int
     match physical
-        PqBoolean          => 0
-        PqInt32            => 4
-        PqInt64            => 8
-        PqInt96            => 12
-        PqFloat            => 4
-        PqDouble           => 8
-        PqByteArray        => 0
+        PqBoolean           => 0
+        PqInt32             => 4
+        PqInt64             => 8
+        PqInt96             => 12
+        PqFloat             => 4
+        PqDouble            => 8
+        PqByteArray         => 0
         PqFixedLenByteArray => type_length
 
 // Whether values of this physical type are one bit each.
@@ -376,21 +381,21 @@ pub fn repetition_name(r: PqRepetition) -> Str
 // The logical annotation's name.
 pub fn logical_name(l: PqLogical) -> Str
     match l
-        PqLogNone                     => "NONE"
-        PqLogString                   => "STRING"
-        PqLogEnum                     => "ENUM"
-        PqLogDecimal(p, s)            => "DECIMAL(${p}, ${s})"
-        PqLogDate                     => "DATE"
-        PqLogTime(utc, u)             => "TIME(${unit_name(u)}, ${utc})"
-        PqLogTimestamp(utc, u)        => "TIMESTAMP(${unit_name(u)}, ${utc})"
-        PqLogInteger(bits, signed)    => "INTEGER(${bits}, ${signed})"
-        PqLogJson                     => "JSON"
-        PqLogBson                     => "BSON"
-        PqLogUuid                     => "UUID"
-        PqLogFloat16                  => "FLOAT16"
-        PqLogList                     => "LIST"
-        PqLogMap                      => "MAP"
-        PqLogUnknown(name)            => "UNKNOWN(${name})"
+        PqLogNone                  => "NONE"
+        PqLogString                => "STRING"
+        PqLogEnum                  => "ENUM"
+        PqLogDecimal(p, s)         => "DECIMAL(${p}, ${s})"
+        PqLogDate                  => "DATE"
+        PqLogTime(utc, u)          => "TIME(${unit_name(u)}, ${utc})"
+        PqLogTimestamp(utc, u)     => "TIMESTAMP(${unit_name(u)}, ${utc})"
+        PqLogInteger(bits, signed) => "INTEGER(${bits}, ${signed})"
+        PqLogJson                  => "JSON"
+        PqLogBson                  => "BSON"
+        PqLogUuid                  => "UUID"
+        PqLogFloat16               => "FLOAT16"
+        PqLogList                  => "LIST"
+        PqLogMap                   => "MAP"
+        PqLogUnknown(name)         => "UNKNOWN(${name})"
 
 // The annotation that applies, given both systems.
 //
@@ -407,18 +412,18 @@ pub fn logical_of(e: PqSchemaElement) -> PqLogical
 // must emit both.
 pub fn converted_of(l: PqLogical) -> PqConverted
     match l
-        PqLogString => PqConvUtf8
-        PqLogEnum => PqConvEnum
-        PqLogDecimal(_, _) => PqConvDecimal
-        PqLogDate => PqConvDate
-        PqLogTime(utc, u) =>
+        PqLogString                => PqConvUtf8
+        PqLogEnum                  => PqConvEnum
+        PqLogDecimal(_, _)         => PqConvDecimal
+        PqLogDate                  => PqConvDate
+        PqLogTime(utc, u)          =>
             if not utc
                 return PqConvNone
             match u
                 PqMillis => PqConvTimeMillis
                 PqMicros => PqConvTimeMicros
                 PqNanos  => PqConvNone
-        PqLogTimestamp(utc, u) =>
+        PqLogTimestamp(utc, u)     =>
             if not utc
                 return PqConvNone
             match u
@@ -426,11 +431,11 @@ pub fn converted_of(l: PqLogical) -> PqConverted
                 PqMicros => PqConvTimestampMicros
                 PqNanos  => PqConvNone
         PqLogInteger(bits, signed) => integer_converted(bits, signed)
-        PqLogJson => PqConvJson
-        PqLogBson => PqConvBson
-        PqLogList => PqConvList
-        PqLogMap => PqConvMap
-        _ => PqConvNone
+        PqLogJson                  => PqConvJson
+        PqLogBson                  => PqConvBson
+        PqLogList                  => PqConvList
+        PqLogMap                   => PqConvMap
+        _                          => PqConvNone
 
 // Whether an element's two annotations disagree.
 //
@@ -442,10 +447,12 @@ pub fn converted_disagrees(e: PqSchemaElement) -> Bool
     if e.converted == PqConvNone
         return false
     match e.logical
-        PqLogNone => return false
+        PqLogNone =>
+            return false
         PqLogMap  =>
             return e.converted != PqConvMap and e.converted != PqConvMapKeyValue
-        other     => return converted_of(other) != e.converted
+        other     =>
+            return converted_of(other) != e.converted
 
 // Every way an element is wrong on its own — a repeated root, a
 // `FIXED_LEN_BYTE_ARRAY` with no type length, a decimal whose precision
@@ -493,14 +500,13 @@ pub fn decimal_max_precision(bytes_wide: Int) -> Int
     if bytes_wide <= 0
         return 0
     var v = 1.0
-    for _ in 0..(8 * bytes_wide - 1)
+    for _ in 0..8 * bytes_wide - 1
         v = v * 2.0
     var digits = 0
     while v >= 10.0
         v = v / 10.0
         digits = digits + 1
     digits
-
 
 // ── the parts the constructors and checks share ─────────────────────
 
@@ -515,29 +521,29 @@ fn unit_name(u: PqTimeUnit) -> Str
 // reader folds into the logical type before this is asked.
 fn promoted(c: PqConverted) -> PqLogical
     match c
-        PqConvNone => PqLogNone
-        PqConvUtf8 => PqLogString
-        PqConvMap => PqLogMap
-        PqConvMapKeyValue => PqLogMap
-        PqConvList => PqLogList
-        PqConvEnum => PqLogEnum
-        PqConvDecimal => PqLogUnknown("DECIMAL")
-        PqConvDate => PqLogDate
-        PqConvTimeMillis => PqLogTime(true, PqMillis)
-        PqConvTimeMicros => PqLogTime(true, PqMicros)
+        PqConvNone            => PqLogNone
+        PqConvUtf8            => PqLogString
+        PqConvMap             => PqLogMap
+        PqConvMapKeyValue     => PqLogMap
+        PqConvList            => PqLogList
+        PqConvEnum            => PqLogEnum
+        PqConvDecimal         => PqLogUnknown("DECIMAL")
+        PqConvDate            => PqLogDate
+        PqConvTimeMillis      => PqLogTime(true, PqMillis)
+        PqConvTimeMicros      => PqLogTime(true, PqMicros)
         PqConvTimestampMillis => PqLogTimestamp(true, PqMillis)
         PqConvTimestampMicros => PqLogTimestamp(true, PqMicros)
-        PqConvUint8 => PqLogInteger(8, false)
-        PqConvUint16 => PqLogInteger(16, false)
-        PqConvUint32 => PqLogInteger(32, false)
-        PqConvUint64 => PqLogInteger(64, false)
-        PqConvInt8 => PqLogInteger(8, true)
-        PqConvInt16 => PqLogInteger(16, true)
-        PqConvInt32 => PqLogInteger(32, true)
-        PqConvInt64 => PqLogInteger(64, true)
-        PqConvJson => PqLogJson
-        PqConvBson => PqLogBson
-        PqConvInterval => PqLogUnknown("INTERVAL")
+        PqConvUint8           => PqLogInteger(8, false)
+        PqConvUint16          => PqLogInteger(16, false)
+        PqConvUint32          => PqLogInteger(32, false)
+        PqConvUint64          => PqLogInteger(64, false)
+        PqConvInt8            => PqLogInteger(8, true)
+        PqConvInt16           => PqLogInteger(16, true)
+        PqConvInt32           => PqLogInteger(32, true)
+        PqConvInt64           => PqLogInteger(64, true)
+        PqConvJson            => PqLogJson
+        PqConvBson            => PqLogBson
+        PqConvInterval        => PqLogUnknown("INTERVAL")
 
 fn integer_converted(bits: Int, signed: Bool) -> PqConverted
     if signed
@@ -566,7 +572,7 @@ fn check_leaf(e: PqSchemaElement, var out: [PqFault])
         PqFixedLenByteArray =>
             if e.type_length <= 0
                 list.push(out, PqBadTypeLength(e.type_length, here))
-        _ => 0
+        _                   => 0
     match e.logical
         PqLogDecimal(p, s) =>
             if p <= 0 or s < 0 or s > p
@@ -574,7 +580,7 @@ fn check_leaf(e: PqSchemaElement, var out: [PqFault])
             else
                 if p > decimal_room(e)
                     list.push(out, PqBadDecimal(p, s, here))
-        _ => 0
+        _                  => 0
 
 // The most digits the leaf's physical type can hold, or a huge number
 // for a variable-width one.
@@ -622,7 +628,8 @@ fn rebuild(elements: [PqSchemaElement], counts: [Int], i: Int,
         next = after
     Ok((PqSchemaElement { name: e.name, repetition: e.repetition, physical: e.physical,
                           type_length: e.type_length, converted: e.converted,
-                          logical: e.logical, children: kids, field_id: e.field_id }, next))
+                          logical: e.logical, children: kids, field_id: e.field_id },
+                          next))
 
 fn flatten_into(e: PqSchemaElement, var elements: [PqSchemaElement], var counts: [Int])
     list.push(elements, PqSchemaElement { name: e.name, repetition: e.repetition,
@@ -636,21 +643,21 @@ fn flatten_into(e: PqSchemaElement, var elements: [PqSchemaElement], var counts:
 // Appends the leaves under `e`, whose ancestors (root excluded) are
 // `above`.
 fn walk(e: PqSchemaElement, above: [PqSchemaElement], var out: [PqColumn])
-    var path = list.clone(above)
-    list.push(path, e)
+    var trail = list.clone(above)
+    list.push(trail, e)
     if list.len(e.children) == 0
         var segments: [Str] = []
-        for p in path
+        for p in trail
             list.push(segments, p.name)
         list.push(out, PqColumn { path: str.join(segments, "."), segments: segments,
                                   physical: e.physical, type_length: e.type_length,
                                   logical: logical_of(e),
-                                  max_definition_level: max_definition_level(path),
-                                  max_repetition_level: max_repetition_level(path),
-                                  repeated_at: repeated_levels(path) })
+                                  max_definition_level: max_definition_level(trail),
+                                  max_repetition_level: max_repetition_level(trail),
+                                  repeated_at: repeated_levels(trail) })
     else
         for child in e.children
-            walk(child, path, var out)
+            walk(child, trail, var out)
 
 // The definition level at which each repeated node's elements exist.
 fn repeated_levels(path: [PqSchemaElement]) -> [Int]
@@ -658,8 +665,10 @@ fn repeated_levels(path: [PqSchemaElement]) -> [Int]
     var depth = 0
     for e in path
         match e.repetition
-            PqRequired => depth = depth
-            PqOptional => depth = depth + 1
+            PqRequired =>
+                depth = depth
+            PqOptional =>
+                depth = depth + 1
             PqRepeated =>
                 depth = depth + 1
                 list.push(out, depth)

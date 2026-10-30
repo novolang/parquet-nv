@@ -44,7 +44,6 @@
 // not base64 anything, which is std.codec's job and the caller's.
 
 use std.bytes
-use std.collections
 use std.list
 use arrowfault
 use arrowtype
@@ -82,45 +81,45 @@ use pqwrite
 pub fn arrow_type_of(physical: PqPhysical, logical: PqLogical,
                      type_length: Int) -> Result<arrowtype.ArrowType, PqFault>
     match physical
-        PqBoolean => Ok(ArrowBool)
-        PqInt32 =>
+        PqBoolean           => Ok(ArrowBool)
+        PqInt32             =>
             match logical
-                PqLogDate => Ok(ArrowDate32)
-                PqLogTime(_, PqMillis) => Ok(ArrowTime32(ArrowMilli))
-                PqLogDecimal(p, s) => Ok(ArrowDecimal128(p, s))
-                PqLogInteger(8, true) => Ok(ArrowInt8)
-                PqLogInteger(8, false) => Ok(ArrowUInt8)
-                PqLogInteger(16, true) => Ok(ArrowInt16)
+                PqLogDate               => Ok(ArrowDate32)
+                PqLogTime(_, PqMillis)  => Ok(ArrowTime32(ArrowMilli))
+                PqLogDecimal(p, s)      => Ok(ArrowDecimal128(p, s))
+                PqLogInteger(8, true)   => Ok(ArrowInt8)
+                PqLogInteger(8, false)  => Ok(ArrowUInt8)
+                PqLogInteger(16, true)  => Ok(ArrowInt16)
                 PqLogInteger(16, false) => Ok(ArrowUInt16)
                 PqLogInteger(32, false) => Ok(ArrowUInt32)
                 PqLogUnknown("UNKNOWN") => Ok(ArrowNull)
-                _ => Ok(ArrowInt32)
-        PqInt64 =>
+                _                       => Ok(ArrowInt32)
+        PqInt64             =>
             match logical
-                PqLogTimestamp(utc, u) => Ok(ArrowTimestamp(unit_of(u), if utc then "UTC" else ""))
-                PqLogTime(_, PqMicros) => Ok(ArrowTime64(ArrowMicro))
-                PqLogTime(_, PqNanos) => Ok(ArrowTime64(ArrowNano))
-                PqLogDecimal(p, s) => Ok(ArrowDecimal128(p, s))
+                PqLogTimestamp(utc, u)  => Ok(ArrowTimestamp(unit_of(u), (if utc then "UTC" else "")))
+                PqLogTime(_, PqMicros)  => Ok(ArrowTime64(ArrowMicro))
+                PqLogTime(_, PqNanos)   => Ok(ArrowTime64(ArrowNano))
+                PqLogDecimal(p, s)      => Ok(ArrowDecimal128(p, s))
                 PqLogInteger(64, false) => Ok(ArrowUInt64)
-                _ => Ok(ArrowInt64)
-        PqInt96 => Ok(ArrowTimestamp(ArrowNano, ""))
-        PqFloat => Ok(ArrowFloat32)
-        PqDouble => Ok(ArrowFloat64)
-        PqByteArray =>
+                _                       => Ok(ArrowInt64)
+        PqInt96             => Ok(ArrowTimestamp(ArrowNano, ""))
+        PqFloat             => Ok(ArrowFloat32)
+        PqDouble            => Ok(ArrowFloat64)
+        PqByteArray         =>
             match logical
-                PqLogString => Ok(ArrowUtf8)
-                PqLogEnum => Ok(ArrowUtf8)
-                PqLogJson => Ok(ArrowUtf8)
+                PqLogString        => Ok(ArrowUtf8)
+                PqLogEnum          => Ok(ArrowUtf8)
+                PqLogJson          => Ok(ArrowUtf8)
                 PqLogDecimal(p, s) => Ok(ArrowDecimal128(p, s))
-                _ => Ok(ArrowBinary)
+                _                  => Ok(ArrowBinary)
         PqFixedLenByteArray =>
             if type_length <= 0
                 return Err(PqBadTypeLength(type_length, pqfault.no_where()))
             match logical
-                PqLogFloat16 => Ok(ArrowFloat16)
-                PqLogUuid => Ok(ArrowFixedSizeBinary(16))
+                PqLogFloat16       => Ok(ArrowFloat16)
+                PqLogUuid          => Ok(ArrowFixedSizeBinary(16))
                 PqLogDecimal(p, s) => Ok(ArrowDecimal128(p, s))
-                _ => Ok(ArrowFixedSizeBinary(type_length))
+                _                  => Ok(ArrowFixedSizeBinary(type_length))
 
 // The Parquet physical type and annotation an Arrow type stores as.
 //
@@ -129,32 +128,32 @@ pub fn arrow_type_of(physical: PqPhysical, logical: PqLogical,
 // the types a Parquet dictionary page can hold.
 pub fn parquet_type_of(t: arrowtype.ArrowType) -> Result<(PqPhysical, PqLogical, Int), PqFault>
     match t
-        ArrowBool => Ok((PqBoolean, PqLogNone, 0))
-        ArrowInt8 => Ok((PqInt32, PqLogInteger(8, true), 0))
-        ArrowInt16 => Ok((PqInt32, PqLogInteger(16, true), 0))
-        ArrowInt32 => Ok((PqInt32, PqLogNone, 0))
-        ArrowInt64 => Ok((PqInt64, PqLogNone, 0))
-        ArrowUInt8 => Ok((PqInt32, PqLogInteger(8, false), 0))
-        ArrowUInt16 => Ok((PqInt32, PqLogInteger(16, false), 0))
-        ArrowUInt32 => Ok((PqInt32, PqLogInteger(32, false), 0))
-        ArrowUInt64 => Ok((PqInt64, PqLogInteger(64, false), 0))
-        ArrowFloat16 => Ok((PqFixedLenByteArray, PqLogFloat16, 2))
-        ArrowFloat32 => Ok((PqFloat, PqLogNone, 0))
-        ArrowFloat64 => Ok((PqDouble, PqLogNone, 0))
-        ArrowUtf8 => Ok((PqByteArray, PqLogString, 0))
-        ArrowLargeUtf8 => Ok((PqByteArray, PqLogString, 0))
-        ArrowBinary => Ok((PqByteArray, PqLogNone, 0))
-        ArrowLargeBinary => Ok((PqByteArray, PqLogNone, 0))
-        ArrowFixedSizeBinary(w) => Ok((PqFixedLenByteArray, PqLogNone, w))
-        ArrowDecimal128(p, s) => Ok((PqFixedLenByteArray, PqLogDecimal(p, s), decimal_bytes(p)))
-        ArrowDate32 => Ok((PqInt32, PqLogDate, 0))
-        ArrowTime32(ArrowMilli) => Ok((PqInt32, PqLogTime(true, PqMillis), 0))
-        ArrowTime64(ArrowMicro) => Ok((PqInt64, PqLogTime(true, PqMicros), 0))
-        ArrowTime64(ArrowNano) => Ok((PqInt64, PqLogTime(true, PqNanos), 0))
+        ArrowBool                        => Ok((PqBoolean, PqLogNone, 0))
+        ArrowInt8                        => Ok((PqInt32, PqLogInteger(8, true), 0))
+        ArrowInt16                       => Ok((PqInt32, PqLogInteger(16, true), 0))
+        ArrowInt32                       => Ok((PqInt32, PqLogNone, 0))
+        ArrowInt64                       => Ok((PqInt64, PqLogNone, 0))
+        ArrowUInt8                       => Ok((PqInt32, PqLogInteger(8, false), 0))
+        ArrowUInt16                      => Ok((PqInt32, PqLogInteger(16, false), 0))
+        ArrowUInt32                      => Ok((PqInt32, PqLogInteger(32, false), 0))
+        ArrowUInt64                      => Ok((PqInt64, PqLogInteger(64, false), 0))
+        ArrowFloat16                     => Ok((PqFixedLenByteArray, PqLogFloat16, 2))
+        ArrowFloat32                     => Ok((PqFloat, PqLogNone, 0))
+        ArrowFloat64                     => Ok((PqDouble, PqLogNone, 0))
+        ArrowUtf8                        => Ok((PqByteArray, PqLogString, 0))
+        ArrowLargeUtf8                   => Ok((PqByteArray, PqLogString, 0))
+        ArrowBinary                      => Ok((PqByteArray, PqLogNone, 0))
+        ArrowLargeBinary                 => Ok((PqByteArray, PqLogNone, 0))
+        ArrowFixedSizeBinary(w)          => Ok((PqFixedLenByteArray, PqLogNone, w))
+        ArrowDecimal128(p, s)            => Ok((PqFixedLenByteArray, PqLogDecimal(p, s), decimal_bytes(p)))
+        ArrowDate32                      => Ok((PqInt32, PqLogDate, 0))
+        ArrowTime32(ArrowMilli)          => Ok((PqInt32, PqLogTime(true, PqMillis), 0))
+        ArrowTime64(ArrowMicro)          => Ok((PqInt64, PqLogTime(true, PqMicros), 0))
+        ArrowTime64(ArrowNano)           => Ok((PqInt64, PqLogTime(true, PqNanos), 0))
         ArrowTimestamp(ArrowMilli, zone) => Ok((PqInt64, PqLogTimestamp(zone != "", PqMillis), 0))
         ArrowTimestamp(ArrowMicro, zone) => Ok((PqInt64, PqLogTimestamp(zone != "", PqMicros), 0))
-        ArrowTimestamp(ArrowNano, zone) => Ok((PqInt64, PqLogTimestamp(zone != "", PqNanos), 0))
-        other => Err(PqUnknownLogicalType(arrowtype.type_name(other), pqfault.no_where()))
+        ArrowTimestamp(ArrowNano, zone)  => Ok((PqInt64, PqLogTimestamp(zone != "", PqNanos), 0))
+        other                            => Err(PqUnknownLogicalType(arrowtype.type_name(other), pqfault.no_where()))
 
 // Whether reading an `INT96` as a nanosecond timestamp loses range.
 //
@@ -194,19 +193,19 @@ pub fn arrow_field_of(e: PqSchemaElement) -> Result<arrowtype.ArrowField, PqFaul
                 var item = inner
                 if list.len(inner.children) == 1
                     item = inner.children[0]
-                let child = arrow_field_of(PqSchemaElement { name: item.name, repetition: if list.len(inner.children) == 1 then item.repetition else PqRequired,
+                let child = arrow_field_of(PqSchemaElement { name: item.name, repetition: (if list.len(inner.children) == 1 then item.repetition else PqRequired),
                                                               physical: item.physical, type_length: item.type_length,
                                                               converted: item.converted, logical: item.logical,
                                                               children: item.children, field_id: item.field_id })!
                 return Ok(arrowtype.nested_field(e.name, ArrowList, nullable, [child]))
-        PqLogMap =>
+        PqLogMap  =>
             if list.len(e.children) == 1 and list.len(e.children[0].children) == 2
                 let kv = e.children[0]
                 let k = arrow_field_of(kv.children[0])!
                 let v = arrow_field_of(kv.children[1])!
                 return Ok(arrowtype.nested_field(e.name, ArrowMap(false), nullable,
                                                  [arrowtype.map_entries(k.data_type, v.data_type, v.nullable)]))
-        _ => 0
+        _         => 0
     var kids: [arrowtype.ArrowField] = []
     for c in e.children
         list.push(kids, arrow_field_of(c)!)
@@ -234,25 +233,28 @@ pub fn parquet_element_of(f: arrowtype.ArrowField) -> Result<PqSchemaElement, Pq
     else
         PqRequired
     match f.data_type
-        ArrowList => return list_element(f, rep)
-        ArrowLargeList => return list_element(f, rep)
-        ArrowFixedSizeList(_) => return list_element(f, rep)
-        ArrowStruct =>
+        ArrowList             =>
+            return list_element(f, rep)
+        ArrowLargeList        =>
+            return list_element(f, rep)
+        ArrowFixedSizeList(_) =>
+            return list_element(f, rep)
+        ArrowStruct           =>
             var kids: [PqSchemaElement] = []
             for c in f.children
                 list.push(kids, parquet_element_of(c)!)
             return Ok(pqtype.group(f.name, rep, kids))
-        ArrowMap(_) =>
+        ArrowMap(_)           =>
             if list.len(f.children) != 1 or list.len(f.children[0].children) != 2
                 return Err(PqUnknownLogicalType("map without key and value", pqfault.no_where()))
             let k = parquet_element_of(f.children[0].children[0])!
             let v = parquet_element_of(f.children[0].children[1])!
             return Ok(pqtype.map_of(f.name, rep, k, v))
-        _ => 0
+        _                     => 0
     let (physical, logical, width) = parquet_type_of(f.data_type)!
     match logical
         PqLogNone => Ok(pqtype.leaf(f.name, rep, physical))
-        _ => Ok(pqtype.annotated_leaf(f.name, rep, physical, width, logical))
+        _         => Ok(pqtype.annotated_leaf(f.name, rep, physical, width, logical))
 
 // The Parquet schema an Arrow schema stores as.
 pub fn parquet_schema_of(s: arrowtype.ArrowSchema) -> Result<PqSchema, PqFault>
@@ -287,7 +289,8 @@ pub fn unmappable_columns(s: PqSchema) -> [Str]
 pub fn levels_to_offsets(page: Bytes, l: PqLevels, c: PqColumn,
                          var dst: Cursor) -> Result<(Int, Int), PqFault>
     if c.max_repetition_level != 1 or list.len(c.repeated_at) != 1
-        return Err(PqEncodingUnsupported("offsets of ${c.max_repetition_level} repetition levels", pqfault.in_chunk(0 - 1, c.path, 0 - 1)))
+        return Err(PqEncodingUnsupported("offsets of ${c.max_repetition_level} repetition levels",
+            pqfault.in_chunk(0 - 1, c.path, 0 - 1)))
     let ds = pqlevel.definitions(page, l)!
     let rs = pqlevel.repetitions(page, l)!
     if list.len(rs) > 0 and rs[0] != 0
@@ -326,10 +329,11 @@ pub fn offsets_to_levels(body: Bytes, a: arrowcol.ArrowArray,
     if c.max_repetition_level == 0
         for i in 0..a.length
             let valid = af(arrowcol.is_valid(body, a, i))!
-            list.push(defs, if valid then c.max_definition_level else c.max_definition_level - 1)
+            list.push(defs, (if valid then c.max_definition_level else c.max_definition_level - 1))
         return Ok((defs, reps))
     if c.max_repetition_level != 1 or list.len(a.children) != 1
-        return Err(PqEncodingUnsupported("levels of ${c.max_repetition_level} repetition levels", pqfault.in_chunk(0 - 1, c.path, 0 - 1)))
+        return Err(PqEncodingUnsupported("levels of ${c.max_repetition_level} repetition levels",
+            pqfault.in_chunk(0 - 1, c.path, 0 - 1)))
     let child = a.children[0]
     for i in 0..a.length
         let valid = af(arrowcol.is_valid(body, a, i))!
@@ -344,8 +348,8 @@ pub fn offsets_to_levels(body: Bytes, a: arrowcol.ArrowArray,
                 list.push(reps, 0)
             for j in 0..len
                 let ok = af(arrowcol.is_valid(body, child, start + j))!
-                list.push(defs, if ok then c.max_definition_level else k)
-                list.push(reps, if j == 0 then 0 else 1)
+                list.push(defs, (if ok then c.max_definition_level else k))
+                list.push(reps, (if j == 0 then 0 else 1))
     Ok((defs, reps))
 
 // ── A column chunk as an Arrow array ────────────────────────────────
@@ -495,7 +499,6 @@ pub fn arrow_schema_text(m: PqFileMeta) -> Result<Str, PqFault>
 pub fn with_arrow_schema(w: PqWriter, base64_text: Str) -> PqWriter
     pqwrite.with_metadata(w, arrow_schema_key(), base64_text)
 
-
 // ── small conversions ───────────────────────────────────────────────
 
 fn af<T>(r: Result<T, ArrowFault>) -> Result<T, PqFault>
@@ -542,7 +545,10 @@ fn be_to_le16(b: Bytes) -> Bytes
         let byte = if k < n
             bytes.byte_at(b, n - 1 - k) ?? 0
         else
-            if negative then 255 else 0
+            if negative
+                255
+            else
+                0
         out = bytes.set_u8(out, k, byte)
     out
 
@@ -555,20 +561,20 @@ fn le16_to_be(b: Bytes, n: Int) -> Bytes
 
 fn cell_width(atype: arrowtype.ArrowType) -> Int
     match atype
-        ArrowBool           => 1
+        ArrowBool             => 1
         ArrowDecimal128(_, _) => 16
-        _                   => arrowtype.fixed_width_bits(atype) / 8
+        _                     => arrowtype.fixed_width_bits(atype) / 8
 
 fn int_cell(v: Int, atype: arrowtype.ArrowType) -> Bytes
     match atype
-        ArrowBool => le_bytes(v, 1)
+        ArrowBool             => le_bytes(v, 1)
         ArrowDecimal128(_, _) =>
             let low = le_bytes(v, 8)
             var high = bytes.zeros(8)
             if v < 0
                 high = bytes.fill(high, 0, 8, 255)
             bytes.concat([low, high])
-        _ => le_bytes(v, cell_width(atype))
+        _                     => le_bytes(v, cell_width(atype))
 
 fn float_cell(x: Float, atype: arrowtype.ArrowType) -> Bytes
     var c = bytes.cursor_le(bytes.zeros(8))
@@ -577,7 +583,7 @@ fn float_cell(x: Float, atype: arrowtype.ArrowType) -> Bytes
             let _ = pqencode.plain_write_floats([x], PqFloat, var c)
             c.seek(0)
             c.bytes(4)
-        _ =>
+        _            =>
             let _ = pqencode.plain_write_floats([x], PqDouble, var c)
             c.seek(0)
             c.bytes(8)
@@ -589,10 +595,10 @@ fn bytes_cell(b: Bytes, atype: arrowtype.ArrowType) -> Bytes
 
 fn null_cell(atype: arrowtype.ArrowType) -> Bytes
     match atype
-        ArrowUtf8           => bytes.zeros(0)
-        ArrowBinary         => bytes.zeros(0)
+        ArrowUtf8               => bytes.zeros(0)
+        ArrowBinary             => bytes.zeros(0)
         ArrowFixedSizeBinary(w) => bytes.zeros(w)
-        other               => bytes.zeros(cell_width(other))
+        other                   => bytes.zeros(cell_width(other))
 
 // ── decoding a chunk ────────────────────────────────────────────────
 
@@ -606,26 +612,26 @@ fn plain_cells(page: Bytes, values: arrowbuf.ArrowBuffer, n: Int, col: PqColumn,
                atype: arrowtype.ArrowType) -> Result<[Bytes], PqFault>
     var out: [Bytes] = []
     match col.physical
-        PqBoolean =>
+        PqBoolean           =>
             for i in 0..n
                 list.push(out, int_cell(pqencode.plain_int_at(page, values, PqBoolean, i)!, atype))
-        PqInt32 =>
+        PqInt32             =>
             for i in 0..n
                 list.push(out, int_cell(pqencode.plain_int_at(page, values, PqInt32, i)!, atype))
-        PqInt64 =>
+        PqInt64             =>
             for i in 0..n
                 list.push(out, int_cell(pqencode.plain_int_at(page, values, PqInt64, i)!, atype))
-        PqInt96 =>
+        PqInt96             =>
             for i in 0..n
                 let at = pqencode.plain_fixed_at(values, 12, i)!
                 list.push(out, int_cell(int96_to_nanos(page, at)!, ArrowInt64))
-        PqFloat =>
+        PqFloat             =>
             for i in 0..n
                 list.push(out, float_cell(pqencode.plain_float_at(page, values, PqFloat, i)!, atype))
-        PqDouble =>
+        PqDouble            =>
             for i in 0..n
                 list.push(out, float_cell(pqencode.plain_float_at(page, values, PqDouble, i)!, atype))
-        PqByteArray =>
+        PqByteArray         =>
             for s in pqencode.plain_byte_array_spans(page, values, n)!
                 list.push(out, bytes_cell(bytes.slice(page, s.start, s.start + s.len), atype))
         PqFixedLenByteArray =>
@@ -635,23 +641,25 @@ fn plain_cells(page: Bytes, values: arrowbuf.ArrowBuffer, n: Int, col: PqColumn,
     Ok(out)
 
 fn value_cells(page: Bytes, values: arrowbuf.ArrowBuffer, enc: PqEncoding, n: Int, col: PqColumn,
-               atype: arrowtype.ArrowType, dict: [Bytes], have_dict: Bool) -> Result<[Bytes], PqFault>
+               atype: arrowtype.ArrowType, dict: [Bytes],
+               have_dict: Bool) -> Result<[Bytes], PqFault>
     let e = pqencode.effective_encoding(enc, false)
     var out: [Bytes] = []
     match e
-        PqPlain => return plain_cells(page, values, n, col, atype)
-        PqRleDictionary =>
+        PqPlain                =>
+            return plain_cells(page, values, n, col, atype)
+        PqRleDictionary        =>
             if not have_dict
                 return Err(PqDictionaryMissing(pqfault.no_where()))
             for i in pqencode.rle_decode_indices(page, values, n)!
                 if i < 0 or i >= list.len(dict)
                     return Err(PqDictionaryIndexOutOfRange(i, list.len(dict), pqfault.no_where()))
                 list.push(out, bytes.clone(dict[i]))
-        PqRle =>
-            let (bits, _) = pqencode.rle_decode_levels(page, values.start, 1, n)!
-            for b in bits
+        PqRle                  =>
+            let (flags, _) = pqencode.rle_decode_levels(page, values.start, 1, n)!
+            for b in flags
                 list.push(out, int_cell(b, atype))
-        PqDeltaBinaryPacked =>
+        PqDeltaBinaryPacked    =>
             for v in pqencode.delta_binary_decode(page, values, n)!
                 let wrapped = if col.physical == PqInt32
                     wrap32(v)
@@ -661,10 +669,10 @@ fn value_cells(page: Bytes, values: arrowbuf.ArrowBuffer, enc: PqEncoding, n: In
         PqDeltaLengthByteArray =>
             for s in pqencode.delta_length_decode(page, values, n)!
                 list.push(out, bytes_cell(bytes.slice(page, s.start, s.start + s.len), atype))
-        PqDeltaByteArray =>
+        PqDeltaByteArray       =>
             for b in pqencode.delta_byte_array_decode(page, values, n)!
                 list.push(out, bytes_cell(b, atype))
-        PqByteStreamSplit =>
+        PqByteStreamSplit      =>
             let width = if col.physical == PqFixedLenByteArray
                 col.type_length
             else
@@ -674,7 +682,8 @@ fn value_cells(page: Bytes, values: arrowbuf.ArrowBuffer, enc: PqEncoding, n: In
             tmp.seek(0)
             let plain = tmp.bytes(width * n)
             return plain_cells(plain, arrowbuf.buffer(0, width * n), n, col, atype)
-        other => return Err(PqEncodingUnsupported(pqencode.encoding_name(other), pqfault.no_where()))
+        other                  =>
+            return Err(PqEncodingUnsupported(pqencode.encoding_name(other), pqfault.no_where()))
     Ok(out)
 
 fn wrap32(v: Int) -> Int
@@ -715,26 +724,27 @@ fn make_array(atype: arrowtype.ArrowType, valids: [Bool], cells: [Bytes],
     let n = list.len(valids)
     let nulls = count_false(valids)
     match atype
-        ArrowNull => return Ok(arrowcol.array(ArrowNull, n, n, []))
+        ArrowNull =>
+            return Ok(arrowcol.array(ArrowNull, n, n, []))
         _         => 0
     var validity = arrowbuf.no_buffer()
     if nulls > 0
         validity = put_buffer(var dst, bitmap(valids))!
     match atype
-        ArrowBool =>
+        ArrowBool   =>
             var flags: [Bool] = []
             for c in cells
                 list.push(flags, (bytes.byte_at(c, 0) ?? 0) == 1)
-            let bits = put_buffer(var dst, bitmap(flags))!
-            Ok(arrowcol.array(atype, n, nulls, [validity, bits]))
-        ArrowUtf8 => varlen(atype, n, nulls, validity, cells, var dst)
+            let packed = put_buffer(var dst, bitmap(flags))!
+            Ok(arrowcol.array(atype, n, nulls, [validity, packed]))
+        ArrowUtf8   => varlen(atype, n, nulls, validity, cells, var dst)
         ArrowBinary => varlen(atype, n, nulls, validity, cells, var dst)
-        _ =>
+        _           =>
             let data = put_buffer(var dst, bytes.concat(cells))!
             Ok(arrowcol.array(atype, n, nulls, [validity, data]))
 
-fn varlen(atype: arrowtype.ArrowType, n: Int, nulls: Int, validity: arrowbuf.ArrowBuffer, cells: [Bytes],
-          var dst: Cursor) -> Result<arrowcol.ArrowArray, PqFault>
+fn varlen(atype: arrowtype.ArrowType, n: Int, nulls: Int, validity: arrowbuf.ArrowBuffer,
+          cells: [Bytes], var dst: Cursor) -> Result<arrowcol.ArrowArray, PqFault>
     var offsets = bytes.zeros(4 * (n + 1))
     var total = 0
     for i in 0..n
@@ -762,12 +772,14 @@ fn decode_chunk(body: Bytes, body_at: Int, chunk: PqColumnChunk, col: PqColumn,
                 let dh = pqpage.read_dictionary_header(body, h)!
                 match pqencode.effective_encoding(dh.encoding, true)
                     PqPlain => 0
-                    other => return Err(PqEncodingUnsupported(pqencode.encoding_name(other), pqfault.in_chunk(0 - 1, col.path, h0.payload_at)))
+                    other   =>
+                        return Err(PqEncodingUnsupported(pqencode.encoding_name(other),
+                            pqfault.in_chunk(0 - 1, col.path, h0.payload_at)))
                 let page = pqread.page_payload(body, h, chunk.codec, supplied, cfg, 1073741824)!
                 dict = plain_cells(page, arrowbuf.buffer(0, bytes.len(page)), dh.num_values, col, atype)!
                 have_dict = true
-            PqIndexPage => 0
-            _ =>
+            PqIndexPage      => 0
+            _                =>
                 let d = pqpage.read_data_page(body, h)!
                 let (page, levels, values) = pqread.open_page(body, h, d, chunk, col, supplied, cfg, 1073741824)!
                 let ds = pqlevel.definitions(page, levels)!
@@ -799,7 +811,8 @@ fn decode_chunk(body: Bytes, body_at: Int, chunk: PqColumnChunk, col: PqColumn,
         let a = make_array(atype, valids, full, var dst)!
         return Ok((a, dst.pos() - start))
     if col.max_repetition_level != 1 or list.len(col.repeated_at) != 1
-        return Err(PqEncodingUnsupported("${col.max_repetition_level} levels of repetition in ${col.path}", pqfault.in_chunk(0 - 1, col.path, 0 - 1)))
+        return Err(PqEncodingUnsupported("${col.max_repetition_level} levels of repetition in ${col.path}",
+            pqfault.in_chunk(0 - 1, col.path, 0 - 1)))
     let k = col.repeated_at[0]
     var evalid: [Bool] = []
     var ecells: [Bytes] = []
@@ -858,7 +871,7 @@ fn encode_chunk(w: PqWriter, body: Bytes, a: arrowcol.ArrowArray, col: PqColumn,
         for i in 0..a.length
             if af(arrowcol.is_valid(body, a, i))!
                 let (s, e) = af(arrowcol.child_range(body, a, i))!
-                for j in 0..(e - s)
+                for j in 0..e - s
                     if af(arrowcol.is_valid(body, leaf, s + j))!
                         list.push(idxs, s + j)
     // Where each record begins among the slots.
@@ -872,13 +885,19 @@ fn encode_chunk(w: PqWriter, body: Bytes, a: arrowcol.ArrowArray, col: PqColumn,
     var floats: [Float] = []
     var blobs: [Bytes] = []
     match col.physical
-        PqInt32 => ints = int_values(body, leaf, idxs)!
-        PqInt64 => ints = int_values(body, leaf, idxs)!
-        PqFloat => floats = float_values(body, leaf, idxs)!
-        PqDouble => floats = float_values(body, leaf, idxs)!
-        PqByteArray => blobs = blob_values(body, leaf, idxs, col)!
-        PqFixedLenByteArray => blobs = blob_values(body, leaf, idxs, col)!
-        _ => 0
+        PqInt32             =>
+            ints = int_values(body, leaf, idxs)!
+        PqInt64             =>
+            ints = int_values(body, leaf, idxs)!
+        PqFloat             =>
+            floats = float_values(body, leaf, idxs)!
+        PqDouble            =>
+            floats = float_values(body, leaf, idxs)!
+        PqByteArray         =>
+            blobs = blob_values(body, leaf, idxs, col)!
+        PqFixedLenByteArray =>
+            blobs = blob_values(body, leaf, idxs, col)!
+        _                   => 0
     var bools: [Bool] = []
     if col.physical == PqBoolean
         for i in idxs
@@ -895,7 +914,7 @@ fn encode_chunk(w: PqWriter, body: Bytes, a: arrowcol.ArrowArray, col: PqColumn,
             let key = bytes.to_hex(b)
             match seen.get(key)
                 Some(code) => list.push(codes, code)
-                None =>
+                None       =>
                     let code = list.len(dict)
                     seen.insert(key, code)
                     list.push(dict, bytes.clone(b))
@@ -934,40 +953,47 @@ fn encode_chunk(w: PqWriter, body: Bytes, a: arrowcol.ArrowArray, col: PqColumn,
             cur = next
         else
             match col.physical
-                PqInt32 =>
+                PqInt32             =>
                     let (next, _) = pqwrite.write_int_page(cur, col, ints[from:upto], pd, pr, buf, var scratch, var dst)!
                     cur = next
-                PqInt64 =>
+                PqInt64             =>
                     let (next, _) = pqwrite.write_int_page(cur, col, ints[from:upto], pd, pr, buf, var scratch, var dst)!
                     cur = next
-                PqFloat =>
+                PqFloat             =>
                     let (next, _) = pqwrite.write_float_page(cur, col, floats[from:upto], pd, pr, buf, var scratch, var dst)!
                     cur = next
-                PqDouble =>
+                PqDouble            =>
                     let (next, _) = pqwrite.write_float_page(cur, col, floats[from:upto], pd, pr, buf, var scratch, var dst)!
                     cur = next
-                PqBoolean =>
+                PqBoolean           =>
                     let (next, _) = pqwrite.write_bool_page(cur, col, bools[from:upto], pd, pr, buf, var scratch, var dst)!
                     cur = next
-                PqByteArray =>
+                PqByteArray         =>
                     let (next, _) = pqwrite.write_bytes_page(cur, col, blobs[from:upto], pd, pr, buf, var scratch, var dst)!
                     cur = next
                 PqFixedLenByteArray =>
                     let (next, _) = pqwrite.write_bytes_page(cur, col, blobs[from:upto], pd, pr, buf, var scratch, var dst)!
                     cur = next
-                PqInt96 => return Err(PqEncodingUnsupported("INT96", pqfault.in_chunk(0 - 1, col.path, 0 - 1)))
+                PqInt96             =>
+                    return Err(PqEncodingUnsupported("INT96", pqfault.in_chunk(0 - 1, col.path, 0 - 1)))
         stored_at = upto
         r0 = r1
     let nulls = list.len(defs) - list.len(idxs)
     var st = pqwrite.int_stats([], nulls)
     match col.physical
-        PqInt32 => st = pqwrite.int_stats(ints, nulls)
-        PqInt64 => st = pqwrite.int_stats(ints, nulls)
-        PqFloat => st = pqwrite.float_stats(floats, nulls)
-        PqDouble => st = pqwrite.float_stats(floats, nulls)
-        PqByteArray => st = pqwrite.bytes_stats(blobs, nulls, 64)
-        PqFixedLenByteArray => st = pqwrite.bytes_stats(blobs, nulls, 64)
-        _ => 0
+        PqInt32             =>
+            st = pqwrite.int_stats(ints, nulls)
+        PqInt64             =>
+            st = pqwrite.int_stats(ints, nulls)
+        PqFloat             =>
+            st = pqwrite.float_stats(floats, nulls)
+        PqDouble            =>
+            st = pqwrite.float_stats(floats, nulls)
+        PqByteArray         =>
+            st = pqwrite.bytes_stats(blobs, nulls, 64)
+        PqFixedLenByteArray =>
+            st = pqwrite.bytes_stats(blobs, nulls, 64)
+        _                   => 0
     let closed = pqwrite.close_chunk(cur, col, st, true)!
     Ok((closed, closed.written - first))
 
@@ -983,14 +1009,15 @@ fn float_values(body: Bytes, leaf: arrowcol.ArrowArray, idxs: [Int]) -> Result<[
         list.push(out, af(arrowcol.float_at(body, leaf, i))!)
     Ok(out)
 
-fn blob_values(body: Bytes, leaf: arrowcol.ArrowArray, idxs: [Int], col: PqColumn) -> Result<[Bytes], PqFault>
+fn blob_values(body: Bytes, leaf: arrowcol.ArrowArray, idxs: [Int],
+               col: PqColumn) -> Result<[Bytes], PqFault>
     var out: [Bytes] = []
     for i in idxs
         match leaf.data_type
             ArrowDecimal128(_, _) =>
                 let s = af(arrowcol.decimal_bytes_at(body, leaf, i))!
                 list.push(out, le16_to_be(bytes.slice(body, s.start, s.start + s.len), col.type_length))
-            _ =>
+            _                     =>
                 let s = af(arrowcol.span_at(body, leaf, i))!
                 list.push(out, bytes.slice(body, s.start, s.start + s.len))
     Ok(out)

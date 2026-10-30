@@ -13,13 +13,10 @@ use std.test
 use std.list
 use std.str
 use pqwrite
-use pqread
 use pqmeta
 use pqarrow
 use pqcomp
 use pqtype
-use pqencode
-use pqfault
 use arrowcol
 use arrowtype
 use arrowbuf
@@ -64,10 +61,10 @@ fn expected_six(rows: Int) -> Str
     var cols: [[Str]] = [[], [], [], [], [], []]
     for i in 0..rows
         list.push(cols[0], str.from_int(qty_of(i)))
-        list.push(cols[1], if i % 4 == 1 then "null" else dbits(price_of(i)))
-        list.push(cols[2], if i % 3 == 0 then "1" else "0")
-        list.push(cols[3], if i % 5 == 2 then "null" else bytes.to_hex(bytes.from_str(names()[i % 4])))
-        list.push(cols[4], if i % 6 == 5 then "null" else str.from_int(cnt_of(i)))
+        list.push(cols[1], (if i % 4 == 1 then "null" else dbits(price_of(i))))
+        list.push(cols[2], (if i % 3 == 0 then "1" else "0"))
+        list.push(cols[3], (if i % 5 == 2 then "null" else bytes.to_hex(bytes.from_str(names()[i % 4]))))
+        list.push(cols[4], (if i % 6 == 5 then "null" else str.from_int(cnt_of(i))))
         list.push(cols[5], dbits(ratio_of(i)))
     let heads = ["qty", "price", "flag", "label", "cnt", "ratio"]
     var out = ""
@@ -91,7 +88,11 @@ fn six_file(codec: PqCodec, dictionary: Bool) -> Bytes
         for c in 0..6
             var at = lo
             if c == 3 and dictionary
-                let (w2, _) = pqwrite.write_dictionary_page(w, cols[3], [bytes.from_str("north"), bytes.from_str("south"), bytes.from_str("east"), bytes.from_str("west")], buf, var scratch, var dst)!
+                let (w2, _) = pqwrite.write_dictionary_page(w, cols[3], [bytes.from_str("north"),
+                    bytes.from_str("south"),
+                    bytes.from_str("east"),
+                    bytes.from_str("west")],
+                buf, var scratch, var dst)!
                 w = w2
             while at < hi
                 let up = if at + 5 < hi
@@ -110,19 +111,19 @@ fn six_file(codec: PqCodec, dictionary: Bool) -> Bytes
                             list.push(qs, qty_of(i))
                             list.push(defs, 0)
                         1 =>
-                            list.push(defs, if i % 4 == 1 then 0 else 1)
+                            list.push(defs, (if i % 4 == 1 then 0 else 1))
                             if i % 4 != 1
                                 list.push(fs_, price_of(i))
                         2 =>
                             list.push(bs, i % 3 == 0)
                             list.push(defs, 0)
                         3 =>
-                            list.push(defs, if i % 5 == 2 then 0 else 1)
+                            list.push(defs, (if i % 5 == 2 then 0 else 1))
                             if i % 5 != 2
                                 list.push(ls, bytes.from_str(names()[i % 4]))
                                 list.push(codes, i % 4)
                         4 =>
-                            list.push(defs, if i % 6 == 5 then 0 else 1)
+                            list.push(defs, (if i % 6 == 5 then 0 else 1))
                             if i % 6 != 5
                                 list.push(qs, cnt_of(i))
                         _ =>
@@ -155,11 +156,16 @@ fn six_file(codec: PqCodec, dictionary: Bool) -> Bytes
                 at = up
             var st = pqwrite.int_stats([], 0)
             match c
-                0 => st = pqwrite.int_stats(ints_of(lo, hi, 0), 0)
-                1 => st = pqwrite.float_stats(floats_of(lo, hi), nulls_of(lo, hi, 4, 1))
-                4 => st = pqwrite.int_stats(ints_of(lo, hi, 4), nulls_of(lo, hi, 6, 5))
-                5 => st = pqwrite.float_stats(ratios_of(lo, hi), 0)
-                _ => st = pqwrite.int_stats([], 0)
+                0 =>
+                    st = pqwrite.int_stats(ints_of(lo, hi, 0), 0)
+                1 =>
+                    st = pqwrite.float_stats(floats_of(lo, hi), nulls_of(lo, hi, 4, 1))
+                4 =>
+                    st = pqwrite.int_stats(ints_of(lo, hi, 4), nulls_of(lo, hi, 6, 5))
+                5 =>
+                    st = pqwrite.float_stats(ratios_of(lo, hi), 0)
+                _ =>
+                    st = pqwrite.int_stats([], 0)
             w = pqwrite.close_chunk(w, cols[c], st, c != 2 and c != 3)!
         w = pqwrite.close_row_group(w, hi - lo)!
         lo = hi
@@ -209,7 +215,7 @@ fn settle(name: Str, file: Bytes, text: Str) -> Bool
             Some(fd) =>
                 let _ = fs.write_at(fd, 0, bytes.to_byte_list(file))
                 fs.close(fd)
-            None => 0
+            None     => 0
         let _ = fs.write("tests/fixtures/" + name + ".expected", text)
         return true
     bytes.to_hex(golden(name)) == bytes.to_hex(file) and (fs.read("tests/fixtures/" + name + ".expected") ?? "") == text
@@ -281,10 +287,10 @@ fn arrow_batch() -> arrowcol.ArrowBatch
 fn arrow_expected() -> Str
     var words: [Str] = []
     for w in ["one", "three", "", "four", "one", "", "three", "four"]
-        list.push(words, if w == "" then "null" else bytes.to_hex(bytes.from_str(w)))
+        list.push(words, (if w == "" then "null" else bytes.to_hex(bytes.from_str(w))))
     var xs: [Str] = []
     for i in 0..8
-        list.push(xs, if i == 3 then "null" else dbits(i * 0.125))
+        list.push(xs, (if i == 3 then "null" else dbits(i * 0.125)))
     let k = 1000000007
     "tags=[],[${k}],[${2 * k};${3 * k}],null,[${4 * k};${5 * k};${6 * k}],[${7 * k}],[],[${8 * k};${9 * k}]\n"
         + "word=" + str.join(words, ",") + "\nx=" + str.join(xs, ",") + "\n"

@@ -305,8 +305,14 @@ pub fn may_overlap(s: PqStats, physical: PqPhysical, low: Bytes, high: Bytes,
     if not stats_are_trustworthy(s, physical, created_by)
         return true
     let (lo, hi, unsigned) = bounds_of(s)
-    let has_lo = if unsigned then s.has_min_value else s.has_min
-    let has_hi = if unsigned then s.has_max_value else s.has_max
+    let has_lo = if unsigned
+        s.has_min_value
+    else
+        s.has_min
+    let has_hi = if unsigned
+        s.has_max_value
+    else
+        s.has_max
     if has_hi
         // The chunk's largest value is below the range's low end.
         let c = compare(physical, bytes.slice(s.body, hi.start, hi.start + hi.len), low)
@@ -350,7 +356,10 @@ pub fn check_stats(s: PqStats, physical: PqPhysical, num_values: Int, path: Str)
     if s.has_distinct_count and s.distinct_count < 0
         list.push(out, PqBadStatistics(path, pqfault.no_where()))
     let (lo, hi, unsigned) = bounds_of(s)
-    let both = if unsigned then s.has_min_value and s.has_max_value else s.has_min and s.has_max
+    let both = if unsigned
+        s.has_min_value and s.has_max_value
+    else
+        s.has_min and s.has_max
     if both
         let c = compare(physical, bytes.slice(s.body, lo.start, lo.start + lo.len),
                         bytes.slice(s.body, hi.start, hi.start + hi.len))
@@ -399,7 +408,8 @@ pub fn read_offset_index(src: Bytes, at: Int, len: Int) -> Result<[PqPageLocatio
         let (after, f) = pqthrift.read_field(src, cur)!
         cur = after
         match f.kind
-            PqThriftStop => return Ok(out)
+            PqThriftStop =>
+                return Ok(out)
             _            => 0
         if f.id == 1
             let (a2, h) = pqthrift.read_list_header(src, cur)!
@@ -423,7 +433,8 @@ pub fn read_column_index(src: Bytes, at: Int, len: Int) -> Result<[PqStats], PqF
         let (after, f) = pqthrift.read_field(src, cur)!
         cur = after
         match f.kind
-            PqThriftStop => break
+            PqThriftStop =>
+                break
             _            => 0
         if f.id == 1
             let (a2, h) = pqthrift.read_list_header(src, cur)!
@@ -502,7 +513,6 @@ pub fn codec_of_code(code: Int) -> Result<PqCodec, PqFault>
         7 => Ok(PqLz4Raw)
         _ => Err(PqCodecFailed("code ${code}", "not a compression codec", pqfault.no_where()))
 
-
 // ── Reading the thrift structs ──────────────────────────────────────
 //
 // Each reader takes the cursor at the first field header of a struct
@@ -524,7 +534,8 @@ fn read_file_meta(src: Bytes, c0: PqThriftCursor) -> Result<(PqThriftCursor, PqF
         let (after, f) = pqthrift.read_field(src, cur)!
         cur = after
         match f.kind
-            PqThriftStop => break
+            PqThriftStop =>
+                break
             _            => 0
         match f.id
             1 =>
@@ -561,7 +572,8 @@ fn read_file_meta(src: Bytes, c0: PqThriftCursor) -> Result<(PqThriftCursor, PqF
                 let (c2, v) = pqthrift.read_str(src, cur)!
                 cur = c2
                 created_by = v
-            _ => cur = pqthrift.skip_field(src, cur, f.kind)!
+            _ =>
+                cur = pqthrift.skip_field(src, cur, f.kind)!
     if list.len(elements) == 0
         return Err(PqThriftMissingField("FileMetaData", 2, pqfault.in_footer(cur.at)))
     if version < 1 or version > 2
@@ -571,7 +583,8 @@ fn read_file_meta(src: Bytes, c0: PqThriftCursor) -> Result<(PqThriftCursor, PqF
     Ok((done, PqFileMeta { version: version, schema: schema, num_rows: num_rows, row_groups: groups,
                            key_value_metadata: kvs, created_by: created_by }))
 
-fn read_schema_element(src: Bytes, c0: PqThriftCursor) -> Result<(PqThriftCursor, PqSchemaElement, Int), PqFault>
+fn read_schema_element(src: Bytes,
+                       c0: PqThriftCursor) -> Result<(PqThriftCursor, PqSchemaElement, Int), PqFault>
     var cur = pqthrift.enter_struct(c0)
     var physical_code = 0 - 1
     var type_length = 0
@@ -587,42 +600,43 @@ fn read_schema_element(src: Bytes, c0: PqThriftCursor) -> Result<(PqThriftCursor
         let (after, f) = pqthrift.read_field(src, cur)!
         cur = after
         match f.kind
-            PqThriftStop => break
+            PqThriftStop =>
+                break
             _            => 0
         match f.id
-            1 =>
+            1  =>
                 let (c2, v) = pqthrift.read_i32(src, cur)!
                 cur = c2
                 physical_code = v
-            2 =>
+            2  =>
                 let (c2, v) = pqthrift.read_i32(src, cur)!
                 cur = c2
                 type_length = v
-            3 =>
+            3  =>
                 let (c2, v) = pqthrift.read_i32(src, cur)!
                 cur = c2
                 repetition = repetition_of(v)
-            4 =>
+            4  =>
                 let (c2, v) = pqthrift.read_str(src, cur)!
                 cur = c2
                 name = v
-            5 =>
+            5  =>
                 let (c2, v) = pqthrift.read_i32(src, cur)!
                 cur = c2
                 children = v
-            6 =>
+            6  =>
                 let (c2, v) = pqthrift.read_i32(src, cur)!
                 cur = c2
                 converted = converted_of_code(v)
-            7 =>
+            7  =>
                 let (c2, v) = pqthrift.read_i32(src, cur)!
                 cur = c2
                 scale = v
-            8 =>
+            8  =>
                 let (c2, v) = pqthrift.read_i32(src, cur)!
                 cur = c2
                 precision = v
-            9 =>
+            9  =>
                 let (c2, v) = pqthrift.read_i32(src, cur)!
                 cur = c2
                 field_id = v
@@ -630,17 +644,19 @@ fn read_schema_element(src: Bytes, c0: PqThriftCursor) -> Result<(PqThriftCursor
                 let (c2, l) = read_logical(src, cur)!
                 cur = c2
                 logical = l
-            _ => cur = pqthrift.skip_field(src, cur, f.kind)!
+            _  =>
+                cur = pqthrift.skip_field(src, cur, f.kind)!
     let physical = physical_of_code(physical_code)!
     match logical
         PqLogNone =>
             if converted == PqConvDecimal and precision > 0
-                logical = PqLogDecimal(precision, if scale < 0 then 0 else scale)
-        _ => 0
+                logical = PqLogDecimal(precision, (if scale < 0 then 0 else scale))
+        _         => 0
     let done = pqthrift.leave_struct(cur)!
     Ok((done, PqSchemaElement { name: name, repetition: repetition, physical: physical,
                                 type_length: type_length, converted: converted, logical: logical,
-                                children: [], field_id: field_id }, children))
+                                children: [], field_id: field_id },
+                                children))
 
 fn physical_of_code(code: Int) -> Result<PqPhysical, PqFault>
     if code < 0
@@ -740,40 +756,41 @@ fn read_logical(src: Bytes, c0: PqThriftCursor) -> Result<(PqThriftCursor, PqLog
         let (after, f) = pqthrift.read_field(src, cur)!
         cur = after
         match f.kind
-            PqThriftStop => break
+            PqThriftStop =>
+                break
             _            => 0
         match f.id
-            1 =>
+            1  =>
                 cur = pqthrift.skip_field(src, cur, f.kind)!
                 logical = PqLogString
-            2 =>
+            2  =>
                 cur = pqthrift.skip_field(src, cur, f.kind)!
                 logical = PqLogMap
-            3 =>
+            3  =>
                 cur = pqthrift.skip_field(src, cur, f.kind)!
                 logical = PqLogList
-            4 =>
+            4  =>
                 cur = pqthrift.skip_field(src, cur, f.kind)!
                 logical = PqLogEnum
-            5 =>
+            5  =>
                 let (c2, scale, precision) = read_decimal(src, cur)!
                 cur = c2
                 logical = PqLogDecimal(precision, scale)
-            6 =>
+            6  =>
                 cur = pqthrift.skip_field(src, cur, f.kind)!
                 logical = PqLogDate
-            7 =>
+            7  =>
                 let (c2, utc, unit) = read_time_like(src, cur)!
                 cur = c2
                 logical = PqLogTime(utc, unit)
-            8 =>
+            8  =>
                 let (c2, utc, unit) = read_time_like(src, cur)!
                 cur = c2
                 logical = PqLogTimestamp(utc, unit)
             10 =>
-                let (c2, bits, signed) = read_integer(src, cur)!
+                let (c2, width, signed) = read_integer(src, cur)!
                 cur = c2
-                logical = PqLogInteger(bits, signed)
+                logical = PqLogInteger(width, signed)
             11 =>
                 cur = pqthrift.skip_field(src, cur, f.kind)!
                 logical = PqLogUnknown("UNKNOWN")
@@ -789,7 +806,7 @@ fn read_logical(src: Bytes, c0: PqThriftCursor) -> Result<(PqThriftCursor, PqLog
             15 =>
                 cur = pqthrift.skip_field(src, cur, f.kind)!
                 logical = PqLogFloat16
-            _ =>
+            _  =>
                 cur = pqthrift.skip_field(src, cur, f.kind)!
                 logical = PqLogUnknown("LOGICAL_TYPE_${f.id}")
     let done = pqthrift.leave_struct(cur)!
@@ -803,7 +820,8 @@ fn read_decimal(src: Bytes, c0: PqThriftCursor) -> Result<(PqThriftCursor, Int, 
         let (after, f) = pqthrift.read_field(src, cur)!
         cur = after
         match f.kind
-            PqThriftStop => break
+            PqThriftStop =>
+                break
             _            => 0
         match f.id
             1 =>
@@ -814,13 +832,15 @@ fn read_decimal(src: Bytes, c0: PqThriftCursor) -> Result<(PqThriftCursor, Int, 
                 let (c2, v) = pqthrift.read_i32(src, cur)!
                 cur = c2
                 precision = v
-            _ => cur = pqthrift.skip_field(src, cur, f.kind)!
+            _ =>
+                cur = pqthrift.skip_field(src, cur, f.kind)!
     let done = pqthrift.leave_struct(cur)!
     Ok((done, scale, precision))
 
 // `TimeType` and `TimestampType` share a shape: whether the values are
 // instants, and a union naming the unit.
-fn read_time_like(src: Bytes, c0: PqThriftCursor) -> Result<(PqThriftCursor, Bool, PqTimeUnit), PqFault>
+fn read_time_like(src: Bytes,
+                  c0: PqThriftCursor) -> Result<(PqThriftCursor, Bool, PqTimeUnit), PqFault>
     var cur = pqthrift.enter_struct(c0)
     var utc = false
     var unit = PqMillis
@@ -828,49 +848,59 @@ fn read_time_like(src: Bytes, c0: PqThriftCursor) -> Result<(PqThriftCursor, Boo
         let (after, f) = pqthrift.read_field(src, cur)!
         cur = after
         match f.kind
-            PqThriftStop => break
+            PqThriftStop =>
+                break
             _            => 0
         match f.id
-            1 => utc = pqthrift.read_bool(f)
+            1 =>
+                utc = pqthrift.read_bool(f)
             2 =>
                 var inner = pqthrift.enter_struct(cur)
                 loop
                     let (a2, g) = pqthrift.read_field(src, inner)!
                     inner = a2
                     match g.kind
-                        PqThriftStop => break
+                        PqThriftStop =>
+                            break
                         _            => 0
                     match g.id
-                        2 => unit = PqMicros
-                        3 => unit = PqNanos
-                        _ => unit = PqMillis
+                        2 =>
+                            unit = PqMicros
+                        3 =>
+                            unit = PqNanos
+                        _ =>
+                            unit = PqMillis
                     inner = pqthrift.skip_field(src, inner, g.kind)!
                 cur = pqthrift.leave_struct(inner)!
-            _ => cur = pqthrift.skip_field(src, cur, f.kind)!
+            _ =>
+                cur = pqthrift.skip_field(src, cur, f.kind)!
     let done = pqthrift.leave_struct(cur)!
     Ok((done, utc, unit))
 
 fn read_integer(src: Bytes, c0: PqThriftCursor) -> Result<(PqThriftCursor, Int, Bool), PqFault>
     var cur = pqthrift.enter_struct(c0)
-    var bits = 0
+    var width = 0
     var signed = true
     loop
         let (after, f) = pqthrift.read_field(src, cur)!
         cur = after
         match f.kind
-            PqThriftStop => break
+            PqThriftStop =>
+                break
             _            => 0
         match f.id
             1 =>
                 // An `i8` is one raw byte, not a varint.
                 if cur.at >= bytes.len(src)
                     return Err(PqThriftLengthPastEnd(1, 0, pqfault.in_footer(cur.at)))
-                bits = bytes.byte_at(src, cur.at) ?? 0
+                width = bytes.byte_at(src, cur.at) ?? 0
                 cur = pqthrift.skip_field(src, cur, PqThriftI8)!
-            2 => signed = pqthrift.read_bool(f)
-            _ => cur = pqthrift.skip_field(src, cur, f.kind)!
+            2 =>
+                signed = pqthrift.read_bool(f)
+            _ =>
+                cur = pqthrift.skip_field(src, cur, f.kind)!
     let done = pqthrift.leave_struct(cur)!
-    Ok((done, bits, signed))
+    Ok((done, width, signed))
 
 fn read_key_value(src: Bytes, c0: PqThriftCursor) -> Result<(PqThriftCursor, PqKeyValue), PqFault>
     var cur = pqthrift.enter_struct(c0)
@@ -881,7 +911,8 @@ fn read_key_value(src: Bytes, c0: PqThriftCursor) -> Result<(PqThriftCursor, PqK
         let (after, f) = pqthrift.read_field(src, cur)!
         cur = after
         match f.kind
-            PqThriftStop => break
+            PqThriftStop =>
+                break
             _            => 0
         match f.id
             1 =>
@@ -893,7 +924,8 @@ fn read_key_value(src: Bytes, c0: PqThriftCursor) -> Result<(PqThriftCursor, PqK
                 cur = c2
                 value = v
                 has_value = true
-            _ => cur = pqthrift.skip_field(src, cur, f.kind)!
+            _ =>
+                cur = pqthrift.skip_field(src, cur, f.kind)!
     let done = pqthrift.leave_struct(cur)!
     Ok((done, PqKeyValue { key: key, value: value, has_value: has_value }))
 
@@ -908,7 +940,8 @@ fn read_row_group(src: Bytes, c0: PqThriftCursor) -> Result<(PqThriftCursor, PqR
         let (after, f) = pqthrift.read_field(src, cur)!
         cur = after
         match f.kind
-            PqThriftStop => break
+            PqThriftStop =>
+                break
             _            => 0
         match f.id
             1 =>
@@ -934,12 +967,14 @@ fn read_row_group(src: Bytes, c0: PqThriftCursor) -> Result<(PqThriftCursor, PqR
                 let (c2, v) = pqthrift.read_zigzag(src, cur)!
                 cur = c2
                 ordinal = v
-            _ => cur = pqthrift.skip_field(src, cur, f.kind)!
+            _ =>
+                cur = pqthrift.skip_field(src, cur, f.kind)!
     let done = pqthrift.leave_struct(cur)!
     Ok((done, PqRowGroup { columns: columns, num_rows: rows, total_byte_size: total,
                            file_offset: file_offset, ordinal: ordinal }))
 
-fn read_column_chunk(src: Bytes, c0: PqThriftCursor) -> Result<(PqThriftCursor, PqColumnChunk), PqFault>
+fn read_column_chunk(src: Bytes,
+                     c0: PqThriftCursor) -> Result<(PqThriftCursor, PqColumnChunk), PqFault>
     var cur = pqthrift.enter_struct(c0)
     var chunk = blank_chunk()
     var have_meta = false
@@ -947,7 +982,8 @@ fn read_column_chunk(src: Bytes, c0: PqThriftCursor) -> Result<(PqThriftCursor, 
         let (after, f) = pqthrift.read_field(src, cur)!
         cur = after
         match f.kind
-            PqThriftStop => break
+            PqThriftStop =>
+                break
             _            => 0
         match f.id
             3 =>
@@ -971,7 +1007,8 @@ fn read_column_chunk(src: Bytes, c0: PqThriftCursor) -> Result<(PqThriftCursor, 
                 let (c2, v) = pqthrift.read_i32(src, cur)!
                 cur = c2
                 chunk = with_column_index(chunk, chunk.column_index_offset, v)
-            _ => cur = pqthrift.skip_field(src, cur, f.kind)!
+            _ =>
+                cur = pqthrift.skip_field(src, cur, f.kind)!
     if not have_meta
         return Err(PqThriftMissingField("ColumnChunk", 3, pqfault.in_footer(cur.at)))
     let done = pqthrift.leave_struct(cur)!
@@ -1007,7 +1044,8 @@ fn with_column_index(c: PqColumnChunk, at: Int, len: Int) -> PqColumnChunk
 
 // `ColumnMetaData`, laid over the chunk the enclosing `ColumnChunk` is
 // building.
-fn read_column_meta(src: Bytes, c0: PqThriftCursor, base: PqColumnChunk) -> Result<(PqThriftCursor, PqColumnChunk), PqFault>
+fn read_column_meta(src: Bytes, c0: PqThriftCursor,
+                    base: PqColumnChunk) -> Result<(PqThriftCursor, PqColumnChunk), PqFault>
     var cur = pqthrift.enter_struct(c0)
     var physical = base.physical
     var codec = base.codec
@@ -1024,14 +1062,15 @@ fn read_column_meta(src: Bytes, c0: PqThriftCursor, base: PqColumnChunk) -> Resu
         let (after, f) = pqthrift.read_field(src, cur)!
         cur = after
         match f.kind
-            PqThriftStop => break
+            PqThriftStop =>
+                break
             _            => 0
         match f.id
-            1 =>
+            1  =>
                 let (c2, v) = pqthrift.read_i32(src, cur)!
                 cur = c2
                 physical = physical_of_code(v)!
-            2 =>
+            2  =>
                 let (c2, h) = pqthrift.read_list_header(src, cur)!
                 cur = c2
                 for _ in 0..h.count
@@ -1040,30 +1079,30 @@ fn read_column_meta(src: Bytes, c0: PqThriftCursor, base: PqColumnChunk) -> Resu
                     match pqencode.encoding_of_code(v)
                         Ok(e)  => list.push(encodings, e)
                         Err(_) => list.push(encodings, PqUnknownEncodingCode(v))
-            3 =>
+            3  =>
                 let (c2, h) = pqthrift.read_list_header(src, cur)!
                 cur = c2
                 for _ in 0..h.count
                     let (c3, s) = pqthrift.read_str(src, cur)!
                     cur = c3
                     list.push(segments, s)
-            4 =>
+            4  =>
                 let (c2, v) = pqthrift.read_i32(src, cur)!
                 cur = c2
                 codec = codec_of_code(v)!
-            5 =>
+            5  =>
                 let (c2, v) = pqthrift.read_i64(src, cur)!
                 cur = c2
                 num_values = v
-            6 =>
+            6  =>
                 let (c2, v) = pqthrift.read_i64(src, cur)!
                 cur = c2
                 unc = v
-            7 =>
+            7  =>
                 let (c2, v) = pqthrift.read_i64(src, cur)!
                 cur = c2
                 comp = v
-            9 =>
+            9  =>
                 let (c2, v) = pqthrift.read_i64(src, cur)!
                 cur = c2
                 data_at = v
@@ -1076,7 +1115,8 @@ fn read_column_meta(src: Bytes, c0: PqThriftCursor, base: PqColumnChunk) -> Resu
                 cur = c2
                 stats = s
                 has_stats = true
-            _ => cur = pqthrift.skip_field(src, cur, f.kind)!
+            _  =>
+                cur = pqthrift.skip_field(src, cur, f.kind)!
     let done = pqthrift.leave_struct(cur)!
     Ok((done, PqColumnChunk { path: str.join(segments, "."), physical: physical, codec: codec,
                               num_values: num_values, total_uncompressed_size: unc,
@@ -1111,7 +1151,8 @@ pub fn read_stats(src: Bytes, c0: PqThriftCursor) -> Result<(PqThriftCursor, PqS
         let (after, f) = pqthrift.read_field(src, cur)!
         cur = after
         match f.kind
-            PqThriftStop => break
+            PqThriftStop =>
+                break
             _            => 0
         match f.id
             1 =>
@@ -1144,9 +1185,12 @@ pub fn read_stats(src: Bytes, c0: PqThriftCursor) -> Result<(PqThriftCursor, PqS
                 cur = c2
                 mnv = bytes.slice(src, sp.start, sp.start + sp.len)
                 has_mnv = true
-            7 => max_exact = pqthrift.read_bool(f)
-            8 => min_exact = pqthrift.read_bool(f)
-            _ => cur = pqthrift.skip_field(src, cur, f.kind)!
+            7 =>
+                max_exact = pqthrift.read_bool(f)
+            8 =>
+                min_exact = pqthrift.read_bool(f)
+            _ =>
+                cur = pqthrift.skip_field(src, cur, f.kind)!
     let done = pqthrift.leave_struct(cur)!
     let body = bytes.concat([mn, mx, mnv, mxv])
     let a = bytes.len(mn)
@@ -1161,7 +1205,8 @@ pub fn read_stats(src: Bytes, c0: PqThriftCursor) -> Result<(PqThriftCursor, PqS
                         has_distinct_count: has_distinct, is_max_value_exact: max_exact,
                         is_min_value_exact: min_exact, body: body }))
 
-fn read_location(src: Bytes, c0: PqThriftCursor) -> Result<(PqThriftCursor, PqPageLocation), PqFault>
+fn read_location(src: Bytes,
+                 c0: PqThriftCursor) -> Result<(PqThriftCursor, PqPageLocation), PqFault>
     var cur = pqthrift.enter_struct(c0)
     var offset = 0
     var size = 0
@@ -1170,7 +1215,8 @@ fn read_location(src: Bytes, c0: PqThriftCursor) -> Result<(PqThriftCursor, PqPa
         let (after, f) = pqthrift.read_field(src, cur)!
         cur = after
         match f.kind
-            PqThriftStop => break
+            PqThriftStop =>
+                break
             _            => 0
         match f.id
             1 =>
@@ -1185,7 +1231,8 @@ fn read_location(src: Bytes, c0: PqThriftCursor) -> Result<(PqThriftCursor, PqPa
                 let (c2, v) = pqthrift.read_i64(src, cur)!
                 cur = c2
                 first = v
-            _ => cur = pqthrift.skip_field(src, cur, f.kind)!
+            _ =>
+                cur = pqthrift.skip_field(src, cur, f.kind)!
     let done = pqthrift.leave_struct(cur)!
     Ok((done, PqPageLocation { offset: offset, compressed_page_size: size, first_row_index: first }))
 
@@ -1266,27 +1313,30 @@ fn signed_le(b: Bytes) -> Int
 // the wrong width), which every caller treats as "cannot rule out".
 fn compare(physical: PqPhysical, a: Bytes, b: Bytes) -> Int
     match physical
-        PqInt32 =>
+        PqInt32             =>
             if bytes.len(a) != 4 or bytes.len(b) != 4
                 return 0 - 2
             return order(signed_le(a), signed_le(b))
-        PqInt64 =>
+        PqInt64             =>
             if bytes.len(a) != 8 or bytes.len(b) != 8
                 return 0 - 2
             return order(signed_le(a), signed_le(b))
-        PqFloat =>
+        PqFloat             =>
             if bytes.len(a) != 4 or bytes.len(b) != 4
                 return 0 - 2
             return order_float(pqencode.plain_float_at(a, arrowbuf.buffer(0, 4), PqFloat, 0),
                                pqencode.plain_float_at(b, arrowbuf.buffer(0, 4), PqFloat, 0))
-        PqDouble =>
+        PqDouble            =>
             if bytes.len(a) != 8 or bytes.len(b) != 8
                 return 0 - 2
             return order_float(pqencode.plain_float_at(a, arrowbuf.buffer(0, 8), PqDouble, 0),
                                pqencode.plain_float_at(b, arrowbuf.buffer(0, 8), PqDouble, 0))
-        PqByteArray         => return lexicographic(a, b)
-        PqFixedLenByteArray => return lexicographic(a, b)
-        _                   => return 0 - 2
+        PqByteArray         =>
+            return lexicographic(a, b)
+        PqFixedLenByteArray =>
+            return lexicographic(a, b)
+        _                   =>
+            return 0 - 2
 
 fn order(a: Int, b: Int) -> Int
     if a < b
@@ -1375,6 +1425,7 @@ fn write_file_meta(m: PqFileMeta, var dst: Cursor) -> Result<Int, PqFault>
     pqthrift.write_stop(w, var dst)!
     Ok(dst.pos())
 
+// An `i32` field `id`: the header and the zigzag value.
 pub fn w_i32(w: PqThriftWriter, id: Int, v: Int, var dst: Cursor) -> Result<PqThriftWriter, PqFault>
     let (w1, _) = pqthrift.write_field(w, id, PqThriftI32, var dst)!
     pqthrift.write_zigzag(v, var dst)!
@@ -1393,7 +1444,9 @@ fn w_bin(w: PqThriftWriter, id: Int, v: Bytes, var dst: Cursor) -> Result<PqThri
     pqthrift.write_binary(v, var dst)!
     Ok(w1)
 
-pub fn w_bool(w: PqThriftWriter, id: Int, v: Bool, var dst: Cursor) -> Result<PqThriftWriter, PqFault>
+// A boolean field `id`: the value is in the header and nothing follows.
+pub fn w_bool(w: PqThriftWriter, id: Int, v: Bool,
+              var dst: Cursor) -> Result<PqThriftWriter, PqFault>
     let kind = if v
         PqThriftBoolTrue
     else
@@ -1401,7 +1454,8 @@ pub fn w_bool(w: PqThriftWriter, id: Int, v: Bool, var dst: Cursor) -> Result<Pq
     let (w1, _) = pqthrift.write_field(w, id, kind, var dst)!
     Ok(w1)
 
-fn w_list(w: PqThriftWriter, id: Int, elem: PqThriftType, n: Int, var dst: Cursor) -> Result<PqThriftWriter, PqFault>
+fn w_list(w: PqThriftWriter, id: Int, elem: PqThriftType, n: Int,
+          var dst: Cursor) -> Result<PqThriftWriter, PqFault>
     let (w1, _) = pqthrift.write_field(w, id, PqThriftList, var dst)!
     pqthrift.write_list_header(elem, n, var dst)!
     Ok(w1)
@@ -1420,8 +1474,10 @@ fn w_element(w0: PqThriftWriter, e: PqSchemaElement, children: Int, is_root: Boo
     if children == 0
         w = w_i32(w, 1, physical_code(e.physical), var dst)!
         match e.physical
-            PqFixedLenByteArray => w = w_i32(w, 2, e.type_length, var dst)!
-            _                   => w = w
+            PqFixedLenByteArray =>
+                w = w_i32(w, 2, e.type_length, var dst)!
+            _                   =>
+                w = w
     if not is_root
         w = w_i32(w, 3, repetition_code(e.repetition), var dst)!
     w = w_str(w, 4, e.name, var dst)!
@@ -1433,7 +1489,8 @@ fn w_element(w0: PqThriftWriter, e: PqSchemaElement, children: Int, is_root: Boo
         PqLogDecimal(p, s) =>
             w = w_i32(w, 7, s, var dst)!
             w = w_i32(w, 8, p, var dst)!
-        _ => w = w
+        _                  =>
+            w = w
     if e.field_id >= 0
         w = w_i32(w, 9, e.field_id, var dst)!
     w = w_logical(w, e.logical, var dst)!
@@ -1448,40 +1505,54 @@ fn unit_id(u: PqTimeUnit) -> Int
 
 fn w_logical(w: PqThriftWriter, l: PqLogical, var dst: Cursor) -> Result<PqThriftWriter, PqFault>
     match l
-        PqLogNone => return Ok(w)
+        PqLogNone          =>
+            return Ok(w)
         PqLogUnknown(name) =>
             if name != "UNKNOWN"
                 return Ok(w)
-        _ => 0
+        _                  => 0
     let (w1, _) = pqthrift.write_field(w, 10, PqThriftStruct, var dst)!
     var x = w1
     match l
-        PqLogString  => x = w_empty(x, 1, var dst)!
-        PqLogMap     => x = w_empty(x, 2, var dst)!
-        PqLogList    => x = w_empty(x, 3, var dst)!
-        PqLogEnum    => x = w_empty(x, 4, var dst)!
-        PqLogDecimal(p, s) =>
+        PqLogString                 =>
+            x = w_empty(x, 1, var dst)!
+        PqLogMap                    =>
+            x = w_empty(x, 2, var dst)!
+        PqLogList                   =>
+            x = w_empty(x, 3, var dst)!
+        PqLogEnum                   =>
+            x = w_empty(x, 4, var dst)!
+        PqLogDecimal(p, s)          =>
             let (a, _) = pqthrift.write_field(x, 5, PqThriftStruct, var dst)!
             let b = w_i32(a, 1, s, var dst)!
             let c = w_i32(b, 2, p, var dst)!
             let (d, _) = pqthrift.write_stop(c, var dst)!
             x = d
-        PqLogDate    => x = w_empty(x, 6, var dst)!
-        PqLogTime(utc, u) => x = w_time_like(x, 7, utc, u, var dst)!
-        PqLogTimestamp(utc, u) => x = w_time_like(x, 8, utc, u, var dst)!
-        PqLogInteger(bits, signed) =>
+        PqLogDate                   =>
+            x = w_empty(x, 6, var dst)!
+        PqLogTime(utc, u)           =>
+            x = w_time_like(x, 7, utc, u, var dst)!
+        PqLogTimestamp(utc, u)      =>
+            x = w_time_like(x, 8, utc, u, var dst)!
+        PqLogInteger(width, signed) =>
             let (a, _) = pqthrift.write_field(x, 10, PqThriftStruct, var dst)!
             let (b, _) = pqthrift.write_field(a, 1, PqThriftI8, var dst)!
-            dst.put_u8(bits)
+            dst.put_u8(width)
             let c = w_bool(b, 2, signed, var dst)!
             let (d, _) = pqthrift.write_stop(c, var dst)!
             x = d
-        PqLogUnknown(_) => x = w_empty(x, 11, var dst)!
-        PqLogJson    => x = w_empty(x, 12, var dst)!
-        PqLogBson    => x = w_empty(x, 13, var dst)!
-        PqLogUuid    => x = w_empty(x, 14, var dst)!
-        PqLogFloat16 => x = w_empty(x, 15, var dst)!
-        PqLogNone    => x = x
+        PqLogUnknown(_)             =>
+            x = w_empty(x, 11, var dst)!
+        PqLogJson                   =>
+            x = w_empty(x, 12, var dst)!
+        PqLogBson                   =>
+            x = w_empty(x, 13, var dst)!
+        PqLogUuid                   =>
+            x = w_empty(x, 14, var dst)!
+        PqLogFloat16                =>
+            x = w_empty(x, 15, var dst)!
+        PqLogNone                   =>
+            x = x
     let (done, _) = pqthrift.write_stop(x, var dst)!
     Ok(done)
 
@@ -1495,14 +1566,16 @@ fn w_time_like(w: PqThriftWriter, id: Int, utc: Bool, u: PqTimeUnit,
     let (f, _) = pqthrift.write_stop(e, var dst)!
     Ok(f)
 
-fn w_key_value(w0: PqThriftWriter, kv: PqKeyValue, var dst: Cursor) -> Result<PqThriftWriter, PqFault>
+fn w_key_value(w0: PqThriftWriter, kv: PqKeyValue,
+               var dst: Cursor) -> Result<PqThriftWriter, PqFault>
     var w = w_str(w0, 1, kv.key, var dst)!
     if kv.has_value
         w = w_str(w, 2, kv.value, var dst)!
     let (done, _) = pqthrift.write_stop(w, var dst)!
     Ok(done)
 
-fn w_row_group(w0: PqThriftWriter, g: PqRowGroup, var dst: Cursor) -> Result<PqThriftWriter, PqFault>
+fn w_row_group(w0: PqThriftWriter, g: PqRowGroup,
+               var dst: Cursor) -> Result<PqThriftWriter, PqFault>
     var w = w_list(w0, 1, PqThriftStruct, list.len(g.columns), var dst)!
     for c in g.columns
         w = w_column_chunk(pqthrift.begin_struct(w), c, var dst)!
@@ -1517,7 +1590,8 @@ fn w_row_group(w0: PqThriftWriter, g: PqRowGroup, var dst: Cursor) -> Result<PqT
     let (done, _) = pqthrift.write_stop(w, var dst)!
     Ok(done)
 
-fn w_column_chunk(w0: PqThriftWriter, c: PqColumnChunk, var dst: Cursor) -> Result<PqThriftWriter, PqFault>
+fn w_column_chunk(w0: PqThriftWriter, c: PqColumnChunk,
+                  var dst: Cursor) -> Result<PqThriftWriter, PqFault>
     var w = w_i64(w0, 2, chunk_start(c) + c.total_compressed_size, var dst)!
     let (a, _) = pqthrift.write_field(w, 3, PqThriftStruct, var dst)!
     w = w_i32(a, 1, physical_code(c.physical), var dst)!
@@ -1562,9 +1636,15 @@ pub fn write_stats_field(w: PqThriftWriter, id: Int, s: PqStats,
     if s.has_distinct_count
         x = w_i64(x, 4, s.distinct_count, var dst)!
     if s.has_max_value
-        x = w_bin(x, 5, bytes.slice(s.body, s.max_value_span.start, s.max_value_span.start + s.max_value_span.len), var dst)!
+        x = w_bin(x,
+            5,
+            bytes.slice(s.body, s.max_value_span.start, s.max_value_span.start + s.max_value_span.len),
+            var dst)!
     if s.has_min_value
-        x = w_bin(x, 6, bytes.slice(s.body, s.min_value_span.start, s.min_value_span.start + s.min_value_span.len), var dst)!
+        x = w_bin(x,
+            6,
+            bytes.slice(s.body, s.min_value_span.start, s.min_value_span.start + s.min_value_span.len),
+            var dst)!
     if s.has_max_value
         x = w_bool(x, 7, s.is_max_value_exact, var dst)!
     if s.has_min_value

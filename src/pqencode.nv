@@ -120,29 +120,29 @@ pub fn encoding_of_code(code: Int) -> Result<PqEncoding, PqFault>
 // The encoding's own code.
 pub fn encoding_code(e: PqEncoding) -> Int
     match e
-        PqPlain                => 0
-        PqPlainDictionary      => 2
-        PqRle                  => 3
-        PqBitPacked            => 4
-        PqDeltaBinaryPacked    => 5
-        PqDeltaLengthByteArray => 6
-        PqDeltaByteArray       => 7
-        PqRleDictionary        => 8
-        PqByteStreamSplit      => 9
+        PqPlain                     => 0
+        PqPlainDictionary           => 2
+        PqRle                       => 3
+        PqBitPacked                 => 4
+        PqDeltaBinaryPacked         => 5
+        PqDeltaLengthByteArray      => 6
+        PqDeltaByteArray            => 7
+        PqRleDictionary             => 8
+        PqByteStreamSplit           => 9
         PqUnknownEncodingCode(code) => code
 
 // The encoding's name as the format spells it.
 pub fn encoding_name(e: PqEncoding) -> Str
     match e
-        PqPlain                => "PLAIN"
-        PqPlainDictionary      => "PLAIN_DICTIONARY"
-        PqRle                  => "RLE"
-        PqBitPacked            => "BIT_PACKED"
-        PqDeltaBinaryPacked    => "DELTA_BINARY_PACKED"
-        PqDeltaLengthByteArray => "DELTA_LENGTH_BYTE_ARRAY"
-        PqDeltaByteArray       => "DELTA_BYTE_ARRAY"
-        PqRleDictionary        => "RLE_DICTIONARY"
-        PqByteStreamSplit      => "BYTE_STREAM_SPLIT"
+        PqPlain                     => "PLAIN"
+        PqPlainDictionary           => "PLAIN_DICTIONARY"
+        PqRle                       => "RLE"
+        PqBitPacked                 => "BIT_PACKED"
+        PqDeltaBinaryPacked         => "DELTA_BINARY_PACKED"
+        PqDeltaLengthByteArray      => "DELTA_LENGTH_BYTE_ARRAY"
+        PqDeltaByteArray            => "DELTA_BYTE_ARRAY"
+        PqRleDictionary             => "RLE_DICTIONARY"
+        PqByteStreamSplit           => "BYTE_STREAM_SPLIT"
         PqUnknownEncodingCode(code) => "UNKNOWN(${code})"
 
 // What an encoding MEANS on the page that carries it.
@@ -157,7 +157,7 @@ pub fn effective_encoding(e: PqEncoding, is_dictionary_page: Bool) -> PqEncoding
                 PqPlain
             else
                 PqRleDictionary
-        other => other
+        other             => other
 
 // Whether this encoding stores dictionary indices rather than values.
 pub fn is_dictionary_encoding(e: PqEncoding, is_dictionary_page: Bool) -> Bool
@@ -175,31 +175,31 @@ pub fn is_dictionary_encoding(e: PqEncoding, is_dictionary_page: Bool) -> Bool
 // checking is cheaper than decoding garbage.
 pub fn encoding_fits(e: PqEncoding, physical: PqPhysical) -> Bool
     match e
-        PqPlain                => true
-        PqPlainDictionary      => true
-        PqRleDictionary        => true
-        PqRle =>
+        PqPlain                  => true
+        PqPlainDictionary        => true
+        PqRleDictionary          => true
+        PqRle                    =>
             match physical
                 PqBoolean => true
                 PqInt32   => true
                 PqInt64   => true
                 _         => false
-        PqBitPacked            => false
-        PqDeltaBinaryPacked =>
+        PqBitPacked              => false
+        PqDeltaBinaryPacked      =>
             match physical
                 PqInt32 => true
                 PqInt64 => true
                 _       => false
-        PqDeltaLengthByteArray =>
+        PqDeltaLengthByteArray   =>
             match physical
                 PqByteArray => true
                 _           => false
-        PqDeltaByteArray =>
+        PqDeltaByteArray         =>
             match physical
                 PqByteArray         => true
                 PqFixedLenByteArray => true
                 _                   => false
-        PqByteStreamSplit =>
+        PqByteStreamSplit        =>
             match physical
                 PqFloat             => true
                 PqDouble            => true
@@ -221,13 +221,13 @@ pub fn plain_size(physical: PqPhysical, type_length: Int, count: Int) -> Result<
     if count < 0
         return Err(PqValueCountWrong(0, count, pqfault.no_where()))
     match physical
-        PqBoolean => Ok((count + 7) / 8)
+        PqBoolean           => Ok((count + 7) / 8)
         PqFixedLenByteArray =>
             if type_length <= 0
                 return Err(PqBadTypeLength(type_length, pqfault.no_where()))
             Ok(count * type_length)
-        PqByteArray => Err(PqEncodingUnsupported("PLAIN size of BYTE_ARRAY", pqfault.no_where()))
-        other => Ok(count * pqtype.fixed_width_bytes(other, 0))
+        PqByteArray         => Err(PqEncodingUnsupported("PLAIN size of BYTE_ARRAY", pqfault.no_where()))
+        other               => Ok(count * pqtype.fixed_width_bytes(other, 0))
 
 // Element `i` of a `PLAIN` fixed-width values buffer, as an integer.
 //
@@ -240,33 +240,33 @@ pub fn plain_int_at(page: Bytes, values: arrowbuf.ArrowBuffer, physical: PqPhysi
             if i < 0 or i >= values.len * 8
                 return Err(out_of(values.len * 8, i))
             Ok((byte_of(page, values.start + i / 8) >> (i % 8)) & 1)
-        PqInt32 =>
+        PqInt32   =>
             let at = element_at(values, i, 4)!
             let v = le_at(page, at, 4)
             Ok((if v >= 2147483648 then v - 4294967296 else v))
-        PqInt64 =>
+        PqInt64   =>
             let at = element_at(values, i, 8)!
             Ok(le_at(page, at, 8))
-        PqInt96 =>
+        PqInt96   =>
             // The low eight bytes are the nanoseconds of the day; the
             // Julian day is the four bytes after them, and
             // `pqarrow.int96_to_nanos` reads both.
             let at = element_at(values, i, 12)!
             Ok(le_at(page, at, 8))
-        _ => Err(PqEncodingUnsupported("PLAIN integer of ${pqtype.physical_name(physical)}", pqfault.no_where()))
+        _         => Err(PqEncodingUnsupported("PLAIN integer of ${pqtype.physical_name(physical)}", pqfault.no_where()))
 
 // Element `i` as a float — `FLOAT` and `DOUBLE`.
 pub fn plain_float_at(page: Bytes, values: arrowbuf.ArrowBuffer, physical: PqPhysical,
                       i: Int) -> Result<Float, PqFault>
     check_span(page, values)!
     match physical
-        PqFloat =>
+        PqFloat  =>
             let at = element_at(values, i, 4)!
             Ok(widen32(le_at(page, at, 4)))
         PqDouble =>
             let at = element_at(values, i, 8)!
             Ok(float.from_bits(le_at(page, at, 8)))
-        _ => Err(PqEncodingUnsupported("PLAIN float of ${pqtype.physical_name(physical)}", pqfault.no_where()))
+        _        => Err(PqEncodingUnsupported("PLAIN float of ${pqtype.physical_name(physical)}", pqfault.no_where()))
 
 // The span of element `i` of a `PLAIN` `BYTE_ARRAY` buffer.
 //
@@ -591,7 +591,6 @@ pub fn rle_bound(count: Int, bit_width: Int) -> Int
     let groups = (count + 7) / 8
     groups * (bit_width + 1) + 16
 
-
 // ── the parts the decoders and encoders share ───────────────────────
 
 fn byte_of(page: Bytes, i: Int) -> Int
@@ -688,7 +687,7 @@ fn delta_at(page: Bytes, span: arrowbuf.ArrowBuffer, count: Int) -> Result<([Int
     let (minis, b) = varint_at(page, a, end)!
     let (total, c) = varint_at(page, b, end)!
     let (first_raw, d) = varint_at(page, c, end)!
-    if block <= 0 or minis <= 0 or block % minis != 0 or (block / minis) % 8 != 0
+    if block <= 0 or minis <= 0 or block % minis != 0 or block / minis % 8 != 0
         return Err(PqBadTypeLength(block, pqfault.no_where()))
     if total != count
         return Err(PqValueCountWrong(count, total, pqfault.no_where()))

@@ -205,10 +205,10 @@ pub fn decompress(src: Bytes, payload: arrowbuf.ArrowBuffer, codec: PqCodec, unc
 
 // The codecs this package's writer can emit.
 //
-// `UNCOMPRESSED`, `GZIP` and `ZSTD`.  Not `LZ4_RAW`: lz4-nv's block
-// encoder takes a hash table the caller sizes, which is a knob a page
-// writer would have to invent a default for, and the size difference
-// against ZSTD does not pay for the decision.
+// `UNCOMPRESSED`, `GZIP`, `ZSTD` and `LZ4_RAW`.  lz4-nv's block encoder
+// takes a hash table the caller sizes; the writer uses 2^14 slots, the
+// size at which a page of a few thousand values finds its repeats, and
+// `PqCodecConfig` carries the other choices.
 pub fn writable_codecs() -> [PqCodec]
     [PqUncompressed, PqGzip, PqZstd, PqLz4Raw]
 
@@ -240,11 +240,16 @@ pub fn compress_with(cfg: PqCodecConfig, src: Bytes, at: Int, len: Int, codec: P
     let input = bytes.slice(src, at, at + len)
     var out = bytes.zeros(0)
     match codec
-        PqUncompressed => out = bytes.clone(input)
-        PqGzip         => out = deflate.compress(input, cfg.gzip_format, flate.balanced())
-        PqZstd         => out = zstd_block(input, cfg)!
-        PqLz4Raw       => out = lz4_block(input)!
-        other => return Err(PqCodecUnavailable(pqmeta.codec_name(other), pqfault.no_where()))
+        PqUncompressed =>
+            out = bytes.clone(input)
+        PqGzip         =>
+            out = deflate.compress(input, cfg.gzip_format, flate.balanced())
+        PqZstd         =>
+            out = zstd_block(input, cfg)!
+        PqLz4Raw       =>
+            out = lz4_block(input)!
+        other          =>
+            return Err(PqCodecUnavailable(pqmeta.codec_name(other), pqfault.no_where()))
     let have = dst.remaining()
     if bytes.len(out) > have
         return Err(PqWriteBufferTooSmall(bytes.len(out), have, pqfault.no_where()))
@@ -260,7 +265,6 @@ pub fn compress_with(cfg: PqCodecConfig, src: Bytes, at: Int, len: Int, codec: P
 pub fn should_store_raw(compressed: Int, uncompressed: Int) -> Bool
     compressed >= uncompressed
 
-
 // `decompress_into` under a caller's configuration: the zstd window limit
 // is the configured one.
 pub fn decompress_with(cfg: PqCodecConfig, src: Bytes, payload: arrowbuf.ArrowBuffer,
@@ -274,24 +278,31 @@ pub fn decompress_with(cfg: PqCodecConfig, src: Bytes, payload: arrowbuf.ArrowBu
     let name = pqmeta.codec_name(codec)
     var out = bytes.zeros(0)
     match codec
-        PqUncompressed => out = bytes.slice(src, payload.start, payload.start + payload.len)
-        PqGzip =>
+        PqUncompressed =>
+            out = bytes.slice(src, payload.start, payload.start + payload.len)
+        PqGzip         =>
             let d = inflate.with_limit(inflate.inflater(cfg.gzip_format), uncompressed_size)
             let (d2, first) = inflate.feed(d, bytes.slice(src, payload.start, payload.start + payload.len))
             match inflate.finish(d2)
-                Ok(rest) => out = bytes.concat([first, rest])
-                Err(f)   => return Err(PqCodecFailed(name, f.message(), pqfault.no_where()))
-        PqZstd =>
+                Ok(rest) =>
+                    out = bytes.concat([first, rest])
+                Err(f)   =>
+                    return Err(PqCodecFailed(name, f.message(), pqfault.no_where()))
+        PqZstd         =>
             let d = zstddec.with_limit(zstd_decoder(cfg), uncompressed_size)
             let (d2, first) = zstddec.feed(d, bytes.slice(src, payload.start, payload.start + payload.len))
             match zstddec.finish(d2)
-                Ok(rest) => out = bytes.concat([first, rest])
-                Err(f)   => return Err(PqCodecFailed(name, f.message(), pqfault.no_where()))
-        PqLz4Raw =>
+                Ok(rest) =>
+                    out = bytes.concat([first, rest])
+                Err(f)   =>
+                    return Err(PqCodecFailed(name, f.message(), pqfault.no_where()))
+        PqLz4Raw       =>
             match lz4block.decompress(bytes.slice(src, payload.start, payload.start + payload.len), uncompressed_size)
-                Ok(b)  => out = bytes.clone(b)
-                Err(f) => return Err(PqCodecFailed(name, f.message(), pqfault.no_where()))
-        other =>
+                Ok(b)  =>
+                    out = bytes.clone(b)
+                Err(f) =>
+                    return Err(PqCodecFailed(name, f.message(), pqfault.no_where()))
+        other          =>
             out = supplied_run(src, payload, other, supplied, uncompressed_size)!
     if bytes.len(out) != uncompressed_size
         return Err(PqDecompressedSizeWrong(uncompressed_size, bytes.len(out), pqfault.no_where()))

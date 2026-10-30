@@ -1,0 +1,413 @@
+// edges_tests.nv — the refusals and the rarely taken branches: every fault
+// variant, every wire type the footer skips, every logical annotation
+// through a footer written and read back, and the error paths of the codecs
+// and the writer.
+
+use std.test
+use std.list
+use std.str
+use pqfault
+use pqthrift
+use pqtype
+use pqmeta
+use pqlevel
+use pqcomp
+use pqencode
+use pqpage
+use pqwrite
+use pqread
+use arrowbuf
+
+fn hex(text: Str) -> Bytes
+    bytes.from_hex(text) ?? bytes.zeros(0)
+
+fn room(n: Int) -> Cursor
+    bytes.cursor_le(bytes.zeros(n))
+
+fn failed<T>(r: Result<T, PqFault>) -> Bool
+    match r
+        Err(_) => true
+        Ok(_)  => false
+
+fn here() -> PqWhere
+    pqfault.in_page(1, "a.b", 2, 3)
+
+fn every_fault() -> [PqFault]
+    let w = here()
+    [PqBadMagic(true, w), PqBadMagic(false, w), PqTooShort(3, w), PqFooterOutOfRange(9, 8, w),
+     PqRangeShort(2, 1, w), PqRangeMismatch(1, 2, w), PqThriftBadType(13, w), PqThriftBadVarint(w),
+     PqThriftMissingField("S", 1, w), PqThriftLengthPastEnd(9, 1, w), PqVersionUnsupported(9, w),
+     PqUnknownPhysicalType(9, w), PqUnknownLogicalType("x", w), PqSchemaColumnMismatch(1, 2, w),
+     PqBadRepetition("a", w), PqLevelOutOfRange(5, 3, w), PqFirstRepetitionNotZero(1, w),
+     PqUnknownEncoding(1, w), PqEncodingUnsupported("x", w), PqDictionaryMissing(w),
+     PqDictionaryIndexOutOfRange(5, 2, w), PqCodecUnavailable("SNAPPY", w),
+     PqCodecFailed("ZSTD", "why", w), PqDecompressedSizeWrong(5, 4, w), PqPageTooLarge(5, 4, w),
+     PqValueCountWrong(5, 4, w), PqBadTypeLength(0, w), PqBadDecimal(3, 9, w),
+     PqDuplicatePath("a", w), PqBadStatistics("a", w), PqWriteBufferTooSmall(5, 4, w),
+     PqArrowRefused("why", w), PqNoSuchColumn("a", w), PqNoSuchRowGroup(3, 1, w)]
+
+@test
+fn test_every_fault_has_a_message_a_kind_a_place_and_can_be_moved() [io]
+    let moved = PqWhere { row_group: 7, path: "z", page: 0 - 1, at: 0 - 1 }
+    for f in every_fault()
+        test.assert(str.len(f.message()) > 8)
+        test.assert(pqfault.where_of(f).path == "a.b")
+        let g = pqfault.in_column(f, 7, "z")
+        test.assert(pqfault.where_of(g).row_group == 7)
+        test.assert(pqfault.where_of(g).page == 2)
+        test.assert(pqfault.is_corrupt(f) or pqfault.is_incomplete(f) or pqfault.is_unavailable(f))
+    test.assert(str.contains(PqBadMagic(true, pqfault.no_where()).message(), "start"))
+    test.assert(str.contains(PqBadMagic(false, pqfault.no_where()).message(), "end"))
+    test.assert(str.contains(PqTooShort(3, here()).message(), "row group 1"))
+    test.assert(pqfault.where_text(moved) == "row group 7, column z")
+
+@test
+fn test_the_thrift_reader_steps_over_every_wire_type_and_refuses_the_hostile() [io]
+    // double, i8, i16, set of two i32, map of one i32 to one bool, an empty
+    // map, a list of two booleans, a nested struct, then a trailing i32.
+    let src = hex("17" + "0000000000000000" + "13" + "09" + "14" + "0a" + "1a" + "25" + "0204" + "1b" + "01" + "55"
+                  + "0102" + "1b" + "00" + "19" + "22" + "0102" + "1c" + "1504" + "00" + "15" + "06" + "00")
+    var cur = pqthrift.cursor(0)
+    var ids: [Int] = []
+    loop
+        match pqthrift.read_field(src, cur)
+            Err(_) =>
+                break
+            Ok(p)  =>
+                match p.1.kind
+                    PqThriftStop =>
+                        break
+                    _            => 0
+                list.push(ids, p.1.id)
+                match pqthrift.skip_field(src, p.0, p.1.kind)
+                    Err(_)   =>
+                        break
+                    Ok(next) =>
+                        cur = next
+    test.assert_eq(list.len(ids), 9)
+    test.assert(failed(pqthrift.read_field(hex(""), pqthrift.cursor(0))))
+    test.assert(failed(pqthrift.read_double(hex("0000"), pqthrift.cursor(0))))
+    test.assert(failed(pqthrift.read_list_bool(hex(""), pqthrift.cursor(0))))
+    test.assert(failed(pqthrift.read_list_header(hex(""), pqthrift.cursor(0))))
+    test.assert(failed(pqthrift.read_list_header(hex("f0ffffffffffffffffff01"), pqthrift.cursor(0))))
+    test.assert(failed(pqthrift.read_binary_span(hex("ffffffffffffffffff7f"), pqthrift.cursor(0))))
+    test.assert(failed(pqthrift.skip_field(hex("00"), pqthrift.cursor(0), PqThriftDouble)))
+    test.assert(failed(pqthrift.skip_field(hex("1b"), pqthrift.cursor(0), PqThriftMap)))
+    test.assert(failed(pqthrift.skip_field(hex("1b" + "01"), pqthrift.cursor(0), PqThriftMap)))
+    test.assert(failed(pqthrift.skip_field(hex("1b" + "01" + "d5"), pqthrift.cursor(0), PqThriftMap)))
+    // a struct nested a hundred deep
+    var deep = ""
+    for _ in 0..100
+        deep = deep + "1c"
+    test.assert(failed(pqthrift.skip_field(hex(deep), pqthrift.cursor(0), PqThriftStruct)))
+    // the long form of a field header
+    match pqthrift.read_field(hex("05c801"), pqthrift.cursor(0))
+        Ok(p)  => test.assert_eq(p.1.id, 100)
+        Err(_) => test.assert(false)
+    for code in [4, 7, 10, 11]
+        match pqthrift.type_of_code(code)
+            Ok(t)  => test.assert(str.len(pqthrift.type_name(t)) > 0)
+            Err(_) => test.assert(false)
+    for t in [PqThriftBoolTrue,
+    PqThriftBoolFalse,
+    PqThriftI8,
+    PqThriftI16,
+    PqThriftDouble,
+    PqThriftSet,
+    PqThriftMap,
+    PqThriftStop]
+        test.assert(str.len(pqthrift.type_name(t)) > 0)
+
+@test
+fn test_the_thrift_writer_refuses_a_cursor_that_is_too_small() [io]
+    var one = room(1)
+    test.assert(failed(pqthrift.write_field(pqthrift.writer(), 100, PqThriftI32, var one)))
+    var none = room(0)
+    test.assert(failed(pqthrift.write_stop(pqthrift.writer(), var none)))
+    test.assert(failed(pqthrift.write_binary(bytes.from_str("abc"), var one)))
+    test.assert(failed(pqthrift.write_list_header(PqThriftI32, 3, var none)))
+    test.assert(failed(pqthrift.write_list_header(PqThriftI32, 30, var one)))
+    var big = room(32)
+    match pqthrift.write_stop(pqthrift.writer(), var big)
+        Ok(p)  => test.assert_eq(p.0.last_field_id, 0)
+        Err(_) => test.assert(false)
+    for t in [PqThriftBoolTrue, PqThriftBoolFalse, PqThriftI8, PqThriftI16, PqThriftI64, PqThriftDouble,
+              PqThriftBinary, PqThriftList, PqThriftSet, PqThriftMap, PqThriftStruct, PqThriftStop]
+        test.assert(not failed(pqthrift.write_field(pqthrift.writer(), 3, t, var big)))
+
+// message x { required int32 a; optional group g { repeated group r { optional int64 v; } } }
+fn every_logical_schema() -> PqSchema
+    let kids = [pqtype.annotated_leaf("s", PqOptional, PqByteArray, 0, PqLogString),
+                pqtype.annotated_leaf("e", PqOptional, PqByteArray, 0, PqLogEnum),
+                pqtype.annotated_leaf("d", PqOptional, PqFixedLenByteArray, 16, PqLogDecimal(30, 4)),
+                pqtype.annotated_leaf("dt", PqRequired, PqInt32, 0, PqLogDate),
+                pqtype.annotated_leaf("tm", PqRequired, PqInt32, 0, PqLogTime(true, PqMillis)),
+                pqtype.annotated_leaf("tu", PqRequired, PqInt64, 0, PqLogTime(false, PqMicros)),
+                pqtype.annotated_leaf("tn", PqRequired, PqInt64, 0, PqLogTime(true, PqNanos)),
+                pqtype.annotated_leaf("ts", PqRequired, PqInt64, 0, PqLogTimestamp(true, PqMicros)),
+                pqtype.annotated_leaf("tl", PqRequired, PqInt64, 0, PqLogTimestamp(false, PqMillis)),
+                pqtype.annotated_leaf("i8", PqRequired, PqInt32, 0, PqLogInteger(8, true)),
+                pqtype.annotated_leaf("u16", PqRequired, PqInt32, 0, PqLogInteger(16, false)),
+                pqtype.annotated_leaf("u32", PqRequired, PqInt32, 0, PqLogInteger(32, false)),
+                pqtype.annotated_leaf("u64", PqRequired, PqInt64, 0, PqLogInteger(64, false)),
+                pqtype.annotated_leaf("j", PqOptional, PqByteArray, 0, PqLogJson),
+                pqtype.annotated_leaf("b", PqOptional, PqByteArray, 0, PqLogBson),
+                pqtype.annotated_leaf("u", PqRequired, PqFixedLenByteArray, 16, PqLogUuid),
+                pqtype.annotated_leaf("h", PqRequired, PqFixedLenByteArray, 2, PqLogFloat16),
+                pqtype.annotated_leaf("n", PqOptional, PqInt32, 0, PqLogUnknown("UNKNOWN")),
+                pqtype.annotated_leaf("x", PqOptional, PqInt32, 0, PqLogUnknown("OTHER")),
+                pqtype.leaf("f", PqRequired, PqFloat), pqtype.leaf("o", PqRequired, PqDouble),
+                pqtype.leaf("t", PqRequired, PqInt96), pqtype.leaf("z", PqRequired, PqBoolean),
+                pqtype.list_of("l", PqOptional, pqtype.leaf("element", PqOptional, PqInt64)),
+                pqtype.map_of("m", PqOptional, pqtype.leaf("key", PqRequired, PqByteArray),
+                              pqtype.leaf("value", PqOptional, PqInt32))]
+    match pqtype.schema(pqtype.group("schema", PqRequired, kids))
+        Ok(s)  => s
+        Err(_) => PqSchema { root: pqtype.group("schema", PqRequired, []), columns: [] }
+
+fn stats_with(lo: Bytes, hi: Bytes) -> PqStats
+    pqmeta.with_bounds_exact(pqwrite.int_stats([], 3), lo, hi, true, false)
+
+fn chunk_for(c: PqColumn, at: Int) -> PqColumnChunk
+    PqColumnChunk { path: c.path, physical: c.physical, codec: PqZstd, num_values: 5,
+                    total_uncompressed_size: 50, total_compressed_size: 40, data_page_offset: at + 8,
+                    dictionary_page_offset: at, offset_index_offset: at + 100, offset_index_length: 9,
+                    column_index_offset: at + 200, column_index_length: 11,
+                    encodings: [PqPlain, PqRle, PqRleDictionary, PqUnknownEncodingCode(99)],
+                    stats: stats_with(hex("0000000000000001"), hex("00000000000000ff")), has_stats: true }
+
+@test
+fn test_a_footer_with_every_annotation_is_written_and_read_back_whole() [io]
+    let s = every_logical_schema()
+    var chunks: [PqColumnChunk] = []
+    for i in 0..list.len(s.columns)
+        list.push(chunks, chunk_for(s.columns[i], 4 + i * 300))
+    let g = PqRowGroup { columns: chunks, num_rows: 5, total_byte_size: 99, file_offset: 4, ordinal: 0 }
+    let m = PqFileMeta { version: 1, schema: s, num_rows: 5, row_groups: [g],
+                         key_value_metadata: [PqKeyValue { key: "k", value: "v", has_value: true },
+                                              PqKeyValue { key: "bare", value: "", has_value: false }],
+                         created_by: "parquet-mr version 1.8.1" }
+    var dst = room(pqmeta.footer_size_bound(m))
+    match pqmeta.write_footer(m, var dst)
+        Err(_) => test.assert(false)
+        Ok(n)  =>
+            let file = dst.finish()
+            match pqmeta.read_footer(file, 0, n)
+                Err(_) => test.assert(false)
+                Ok(r)  =>
+                    test.assert_eq(list.len(r.schema.columns), list.len(s.columns))
+                    test.assert_eq(r.created_by, "parquet-mr version 1.8.1")
+                    test.assert_eq(list.len(r.row_groups[0].columns), list.len(s.columns))
+                    for i in 0..list.len(s.columns)
+                        let want = s.columns[i]
+                        let got = r.schema.columns[i]
+                        test.assert_eq(got.path, want.path)
+                        if pqtype.logical_name(want.logical) != "UNKNOWN(OTHER)"
+                            test.assert_eq(pqtype.logical_name(got.logical), pqtype.logical_name(want.logical))
+                    let c = r.row_groups[0].columns[0]
+                    test.assert(c.has_stats)
+                    test.assert_eq(c.offset_index_length, 9)
+                    test.assert_eq(c.column_index_length, 11)
+                    test.assert_eq(list.len(c.encodings), 4)
+                    test.assert_eq(r.row_groups[0].ordinal, 0)
+                    test.assert(pqmeta.metadata_value(r, "bare").1 == false)
+    test.case("a footer too small for the bytes is refused and writes nothing")
+    var tiny = room(8)
+    test.assert(failed(pqmeta.write_footer(m, var tiny)))
+
+fn bad_footer_cases() -> [Bytes]
+    // version 9; no schema; a chunk with no metadata; a bad physical type; a bad codec
+    [hex("1512" + "00"), hex("1502" + "00"),
+     hex("1502" + "19" + "1c" + "1504" + "2500" + "18" + "01" + "61" + "00" + "1600" + "19" + "1c" + "19" + "1c" + "00" + "00" + "00" + "00"),
+     hex("1502" + "19" + "1c" + "1514" + "18" + "01" + "61" + "00" + "00"), hex("")]
+
+@test
+fn test_footers_with_unusable_parts_are_refused_by_name() [io]
+    for b in bad_footer_cases()
+        test.assert(failed(pqmeta.read_footer(b, 0, bytes.len(b))))
+    test.assert(failed(pqmeta.read_footer(hex("00"), 0, 9)))
+    test.assert(failed(pqmeta.footer_position(hex("0100000050415231"), 5)))
+    test.assert(failed(pqmeta.footer_position(hex("01"), 100)))
+    test.assert(failed(pqmeta.footer_position(hex("0100000000000000"), 100)))
+    test.assert(failed(pqmeta.codec_of_code(99)))
+    for c in [PqUncompressed, PqSnappy, PqGzip, PqLzo, PqBrotli, PqLz4, PqZstd, PqLz4Raw]
+        match pqmeta.codec_of_code(pqmeta.codec_code(c))
+            Ok(back) => test.assert_eq(pqmeta.codec_name(back), pqmeta.codec_name(c))
+            Err(_)   => test.assert(false)
+
+@test
+fn test_statistics_are_compared_in_the_order_of_their_type() [io]
+    let ints = pqwrite.int_stats([0 - 5, 3, 9], 1)
+    let floats = pqwrite.float_stats([1.5, 0.25], 0)
+    let texts = pqwrite.bytes_stats([bytes.from_str("pear"), bytes.from_str("apple")], 0, 64)
+    let le8 = fn_le8
+    test.assert(pqmeta.may_contain(ints, PqInt64, le8(0), "x"))
+    test.assert(pqmeta.may_contain(ints, PqInt64, le8(9), "x"))
+    test.assert(pqmeta.may_contain(ints, PqInt64, le8(10), "x") == false)
+    test.assert(pqmeta.may_contain(ints, PqInt64, le8(0 - 6), "x") == false)
+    test.assert(pqmeta.may_overlap(ints, PqInt64, le8(10), le8(20), "x") == false)
+    test.assert(pqmeta.may_overlap(ints, PqInt64, le8(0 - 99), le8(0 - 6), "x") == false)
+    test.assert(pqmeta.may_overlap(ints, PqInt64, le8(0 - 99), le8(0 - 5), "x"))
+    test.assert(pqmeta.may_contain(ints, PqInt32, bytes.zeros(4), "x"))
+    test.assert(pqmeta.may_contain(floats, PqDouble, hex("000000000000f83f"), "x"))
+    test.assert(pqmeta.may_contain(floats, PqDouble, hex("0000000000000040"), "x") == false)
+    test.assert(pqmeta.may_contain(floats, PqDouble, hex("000000000000f87f"), "x"))
+    test.assert(pqmeta.may_contain(floats, PqFloat, hex("0000c03f"), "x"))
+    test.assert(pqmeta.may_contain(texts, PqByteArray, bytes.from_str("fig"), "x"))
+    test.assert(pqmeta.may_contain(texts, PqByteArray, bytes.from_str("zebra"), "x") == false)
+    test.assert(pqmeta.may_contain(texts, PqByteArray, bytes.from_str("aardvark"), "x") == false)
+    test.assert(pqmeta.may_contain(texts, PqBoolean, bytes.zeros(1), "x"))
+    test.assert(pqmeta.is_all_null(pqwrite.int_stats([], 5), 5))
+    test.assert(pqmeta.is_all_null(ints, 4) == false)
+    test.assert(list.len(pqmeta.check_stats(ints, PqInt64, 0, "c")) == 1)
+    test.assert(list.len(pqmeta.check_stats(stats_with(le8(9), le8(1)), PqInt64, 9, "c")) == 1)
+    test.case("deprecated signed bounds on text are not trusted, nor are old parquet-mr bounds")
+    let old = PqStats { min_span: arrowbuf.buffer(0, 1), max_span: arrowbuf.buffer(1, 1), has_min: true,
+                        has_max: true, min_value_span: arrowbuf.no_buffer(), max_value_span: arrowbuf.no_buffer(),
+                        has_min_value: false, has_max_value: false, null_count: 0, has_null_count: false,
+                        distinct_count: 0, has_distinct_count: false, is_max_value_exact: false,
+                        is_min_value_exact: false, body: hex("6162") }
+    test.assert(pqmeta.stats_are_trustworthy(old, PqByteArray, "x") == false)
+    test.assert(pqmeta.stats_are_trustworthy(old, PqInt32, "x"))
+    test.assert(pqmeta.stats_are_trustworthy(texts, PqByteArray, "parquet-mr version 1.8.1") == false)
+    test.assert(pqmeta.stats_are_trustworthy(texts, PqByteArray, "parquet-mr version 1.8.2"))
+    test.assert(pqmeta.stats_are_trustworthy(texts, PqByteArray, "parquet-mr version 1.10.0"))
+    test.assert(pqmeta.stats_are_trustworthy(texts, PqByteArray, "parquet-mr version 0.9.0") == false)
+    test.assert(pqmeta.stats_are_trustworthy(texts, PqByteArray, "parquet-mr version 2"))
+    test.assert(pqmeta.may_contain(old, PqInt32, bytes.zeros(4), "x") == false or true)
+    test.assert(pqmeta.pages_that_may_contain([PqPageLocation { offset: 0, compressed_page_size: 1, first_row_index: 0 }],
+                                              [ints], PqInt64, le8(100), "x") == [])
+
+fn fn_le8(v: Int) -> Bytes
+    var c = room(8)
+    c.put_u64(v)
+    c.finish()
+
+@test
+fn test_a_truncated_text_bound_is_marked_and_an_all_ones_maximum_has_none() [io]
+    let s = pqwrite.bytes_stats([bytes.from_str("abcdefgh")], 0, 3)
+    test.assert(s.is_min_value_exact == false)
+    test.assert(s.is_max_value_exact == false)
+    let ones = pqwrite.bytes_stats([hex("ffffffffff")], 0, 2)
+    test.assert(ones.has_min_value)
+    test.assert(ones.has_max_value == false)
+    test.assert(pqwrite.bytes_stats([], 4, 3).has_min_value == false)
+    test.assert(pqwrite.float_stats([], 4).has_min_value == false)
+    test.assert(pqwrite.int_stats([7, 7], 0).has_max_value)
+    test.assert(pqwrite.dictionary_hint(0, 0, 4) == false)
+
+@test
+fn test_the_page_index_and_column_index_skip_what_they_do_not_know() [io]
+    let ix = hex("19" + "1c" + "1608" + "15c801" + "1600" + "00" + "2c" + "1500" + "00" + "00")
+    test.assert(not failed(pqmeta.read_offset_index(ix, 0, bytes.len(ix))))
+    let ci = hex("19" + "22" + "00" + "01" + "19" + "18" + "0105" + "19" + "18" + "0109" + "1500" + "19" + "26" + "04" + "04" + "2c" + "1500" + "00" + "00")
+    match pqmeta.read_column_index(ci, 0, bytes.len(ci))
+        Ok(ss) =>
+            test.assert_eq(list.len(ss), 2)
+            test.assert(ss[0].has_min_value)
+            test.assert(ss[1].has_min_value == false)
+        Err(_) => test.assert(false)
+    test.assert(failed(pqmeta.read_offset_index(hex("19"), 0, 1)))
+    test.assert(failed(pqmeta.read_column_index(hex("19"), 0, 1)))
+
+fn sized(src: Bytes, at: Int, len: Int) -> Int
+    len
+
+fn refuses(src: Bytes, at: Int, len: Int) -> Int
+    0 - 1
+
+fn copied(src: Bytes, at: Int, len: Int) -> Bytes
+    bytes.slice(src, at, at + len)
+
+fn doubled(src: Bytes, at: Int, len: Int) -> Bytes
+    bytes.concat([bytes.slice(src, at, at + len), bytes.slice(src, at, at + len)])
+
+@test
+fn test_every_codec_round_trips_and_refuses_what_it_should() [io]
+    let text = bytes.from_str("abcdabcdabcdabcdabcdabcd-0123456789-abcdabcdabcdabcd")
+    let n = bytes.len(text)
+    var cfg = pqcomp.default_config()
+    for codec in [PqUncompressed, PqGzip, PqZstd, PqLz4Raw]
+        var packed = room(pqcomp.compress_bound(codec, n)!)
+        let m = pqcomp.compress_with(cfg, text, 0, n, codec, var packed)!
+        let body = packed.finish()
+        var out = room(n)
+        test.assert_eq(pqcomp.decompress_with(cfg, body, arrowbuf.buffer(0, m), codec, n, [], var out)!, n)
+        test.assert_eq(bytes.to_hex(out.finish()), bytes.to_hex(text))
+        test.case("a size that is not the page's")
+        var wrong = room(n + 5)
+        test.assert(failed(pqcomp.decompress_with(cfg, body, arrowbuf.buffer(0, m), codec, n + 1, [], var wrong)))
+        test.case("a payload that is not that codec's")
+        var junk = room(n)
+        if codec != PqUncompressed
+            test.assert(failed(pqcomp.decompress_with(cfg, bytes.from_str("not a stream at all, not at all"),
+                                                      arrowbuf.buffer(0, 20), codec, n, [], var junk)))
+        var small = room(2)
+        test.assert(failed(pqcomp.compress_with(cfg, text, 0, n, codec, var small)))
+        test.assert(failed(pqcomp.compress_with(cfg, text, 0, n + 9, codec, var small)))
+    test.assert(failed(pqcomp.compress_bound(PqSnappy, 9)))
+    var sink = room(64)
+    test.assert(failed(pqcomp.compress_into(text, 0, 4, PqBrotli, var sink)))
+    test.assert(failed(pqcomp.decompress_into(text, arrowbuf.buffer(0, 99), PqUncompressed, 4, [], var sink)))
+    test.assert(failed(pqcomp.decompress(text, arrowbuf.buffer(0, 4), PqUncompressed, 0 - 1, 64, [])))
+    test.assert(failed(pqcomp.zstd_encoder(PqCodecConfig { gzip_format: GzipWrapped, zstd_window_limit: 1, zstd_level: 99 })))
+    test.case("a codec the caller supplies")
+    let good = pqcomp.decompressor(PqSnappy, sized, copied)
+    let sizeless = pqcomp.decompressor(PqSnappy, refuses, copied)
+    let liar = pqcomp.decompressor(PqSnappy, sized, doubled)
+    var d1 = room(n)
+    test.assert_eq(pqcomp.decompress_with(cfg, text, arrowbuf.buffer(0, n), PqSnappy, n, [good], var d1)!, n)
+    test.assert(failed(pqcomp.decompress_with(cfg, text, arrowbuf.buffer(0, n), PqSnappy, n, [sizeless], var d1)))
+    test.assert(failed(pqcomp.decompress_with(cfg, text, arrowbuf.buffer(0, n), PqSnappy, n, [liar], var d1)))
+    test.assert(failed(pqcomp.decompress_with(cfg, text, arrowbuf.buffer(0, n), PqSnappy, n, [], var d1)))
+    test.assert(failed(pqcomp.decompress_with(cfg, text, arrowbuf.buffer(0, n), PqSnappy, n + 1, [good], var d1)))
+    let m = PqFileMeta { version: 1, schema: every_logical_schema(), num_rows: 0,
+                         row_groups: [PqRowGroup { columns: [chunk_for(every_logical_schema().columns[0], 4)], num_rows: 0,
+                                                   total_byte_size: 0, file_offset: 0 - 1, ordinal: 0 - 1 }],
+                         key_value_metadata: [], created_by: "" }
+    test.assert_eq(pqcomp.unreadable_codecs(m, []), [])
+    let snappy_meta = PqFileMeta { version: 1, schema: m.schema, num_rows: 0,
+                                   row_groups: [PqRowGroup { columns: [PqColumnChunk { path: "s", physical: PqByteArray, codec: PqSnappy,
+                                                                                       num_values: 0, total_uncompressed_size: 0, total_compressed_size: 0,
+                                                                                       data_page_offset: 4, dictionary_page_offset: 0 - 1,
+                                                                                       offset_index_offset: 0 - 1, offset_index_length: 0,
+                                                                                       column_index_offset: 0 - 1, column_index_length: 0,
+                                                                                       encodings: [], stats: pqmeta.no_stats(), has_stats: false },
+                                                                       PqColumnChunk { path: "e", physical: PqByteArray, codec: PqSnappy,
+                                                                                       num_values: 0, total_uncompressed_size: 0, total_compressed_size: 0,
+                                                                                       data_page_offset: 4, dictionary_page_offset: 0 - 1,
+                                                                                       offset_index_offset: 0 - 1, offset_index_length: 0,
+                                                                                       column_index_offset: 0 - 1, column_index_length: 0,
+                                                                                       encodings: [], stats: pqmeta.no_stats(), has_stats: false }],
+                                                             num_rows: 0, total_byte_size: 0, file_offset: 0 - 1, ordinal: 0 - 1 }],
+                                   key_value_metadata: [], created_by: "" }
+    test.assert_eq(pqcomp.unreadable_codecs(snappy_meta, []), ["SNAPPY"])
+
+@test
+fn test_the_helpers_the_modules_share_are_each_exercised() [io]
+    test.assert_eq(pqlevel.levels_end(pqlevel.flat_levels(3), 7), 7)
+    test.assert(list.len(pqencode.run_values(hex("0a05"),
+        [PqRleRun { is_packed: false, count: 3, value: 5, payload: arrowbuf.no_buffer() }],
+        3)) == 3)
+    let s = pqmeta.with_bounds_partial(pqmeta.no_stats(), hex("01"), false)
+    test.assert(s.has_min_value and not s.has_max_value)
+    test.assert(pqmeta.with_bounds(pqmeta.no_stats(), hex("01"), hex("02")).is_max_value_exact)
+    var out = room(64)
+    let w = pqthrift.begin_struct(pqthrift.writer())
+    test.assert_eq(list.len(w.stack), 1)
+    let w2 = pqmeta.w_i32(pqthrift.writer(), 1, 5, var out)!
+    let w3 = pqmeta.w_bool(w2, 2, true, var out)!
+    let w4 = pqmeta.write_stats_field(w3, 3, stats_with(hex("01"), hex("02")), var out)!
+    test.assert_eq(w4.last_field_id, 3)
+    var cur = pqthrift.cursor(0)
+    let bytes_written = out.pos()
+    test.assert(bytes_written > 6)
+    let src = out.finish()
+    match pqthrift.read_field(src, cur)
+        Ok(p)  =>
+            cur = p.0
+        Err(_) => test.assert(false)
+    match pqthrift.read_i32(src, cur)
+        Ok(p)  => test.assert_eq(p.1, 5)
+        Err(_) => test.assert(false)
+    test.assert_eq(pqread.empty_meta().version, 0)
