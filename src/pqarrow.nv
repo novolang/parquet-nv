@@ -45,7 +45,6 @@
 
 use std.bytes
 use std.list
-use arrowfault
 use arrowtype
 use arrowcol
 use arrowbuf

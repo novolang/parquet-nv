@@ -16,7 +16,6 @@ use pqarrow
 use pqcomp
 use pqfault
 use arrowcol
-use arrowtype
 
 fn a_config() -> PqCodecConfig
     pqcomp.default_config()
