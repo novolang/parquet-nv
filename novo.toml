@@ -24,7 +24,7 @@ category    = "science"
 tags        = ["parquet", "columnar", "thrift", "row-group", "dictionary-encoding", "statistics", "arrow", "sans-io"]
 repository  = "https://github.com/novolang/parquet-nv"
 maintainers = ["novo-lang"]
-novo        = ">= 0.21.1"
+novo        = ">= 0.23.0"
 
 # A library: no `main`, so `novo pkg build` type-checks and
 # effect-checks every module under `src/` and writes no binary.
