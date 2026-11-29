@@ -3,9 +3,9 @@
 [arrow-nv]
 source = "registry"
 url = "https://registry.novo-lang.org"
-req = "^0.1.0"
-version = "0.1.2"
-hash = "18740680faa207de0eb2627823c3d513d458e482686add0635419a6b7ca4ab1c"
+req = "^0.1.3"
+version = "0.1.3"
+hash = "953791d3285e01312af59a176f5deb9ae72099fc14a80b1d19a445f4ef65c419"
 
 [bitstream-nv]
 source = "registry"

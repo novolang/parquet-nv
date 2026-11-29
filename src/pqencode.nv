@@ -262,7 +262,7 @@ pub fn plain_float_at(page: Bytes, values: arrowbuf.ArrowBuffer, physical: PqPhy
     match physical
         PqFloat  =>
             let at = element_at(values, i, 4)!
-            Ok(widen32(le_at(page, at, 4)))
+            Ok(float.from_bits32(le_at(page, at, 4)))
         PqDouble =>
             let at = element_at(values, i, 8)!
             Ok(float.from_bits(le_at(page, at, 8)))
@@ -343,11 +343,11 @@ pub fn rle_runs(page: Bytes, span: arrowbuf.ArrowBuffer, bit_width: Int,
             if groups <= 0 or groups > 268435455
                 return Err(PqValueCountWrong(left, 0, pqfault.no_where()))
             let want = groups * bit_width
-            let take = min_of(groups * 8, left)
+            let take = math.min(groups * 8, left)
             let need = (take * bit_width + 7) / 8
             if at + need > end
                 return Err(PqRangeShort(at + need - span.start, span.len, pqfault.no_where()))
-            let have = min_of(want, end - at)
+            let have = math.min(want, end - at)
             list.push(runs, PqRleRun { is_packed: true, count: take, value: 0,
                                        payload: arrowbuf.buffer(at, have) })
             at = at + have
@@ -358,7 +358,7 @@ pub fn rle_runs(page: Bytes, span: arrowbuf.ArrowBuffer, bit_width: Int,
                 return Err(PqValueCountWrong(left, 0, pqfault.no_where()))
             if at + vbytes > end
                 return Err(PqRangeShort(at + vbytes - span.start, span.len, pqfault.no_where()))
-            let take = min_of(n, left)
+            let take = math.min(n, left)
             list.push(runs, PqRleRun { is_packed: false, count: take, value: le_at(page, at, vbytes),
                                        payload: arrowbuf.buffer(at, vbytes) })
             at = at + vbytes
@@ -527,7 +527,7 @@ pub fn plain_write_floats(values: [Float], physical: PqPhysical,
     room(dst, want)!
     for v in values
         if width == 4
-            put_le(var dst, narrow32(v), 4)
+            put_le(var dst, float.to_bits32(v), 4)
         else
             put_le(var dst, float.to_bits(v), 8)
     Ok(want)
@@ -596,12 +596,6 @@ pub fn rle_bound(count: Int, bit_width: Int) -> Int
 fn byte_of(page: Bytes, i: Int) -> Int
     bytes.byte_at(page, i) ?? 0
 
-fn min_of(a: Int, b: Int) -> Int
-    if a < b
-        a
-    else
-        b
-
 // An unsigned little-endian integer of `width` bytes at `at`.
 fn le_at(page: Bytes, at: Int, width: Int) -> Int
     var v = 0
@@ -660,7 +654,7 @@ fn bits_of(page: Bytes, bit: Int, width: Int) -> Int
     while got < width
         let b = byte_of(page, pos / 8)
         let off = pos % 8
-        let take = min_of(8 - off, width - got)
+        let take = math.min(8 - off, width - got)
         v = v | (((b >> off) & ((1 << take) - 1)) << got)
         got = got + take
         pos = pos + take
@@ -720,55 +714,6 @@ fn delta_at(page: Bytes, span: arrowbuf.ArrowBuffer, count: Int) -> Result<([Int
                         list.push(out, value)
                 at = at + need
     Ok((out, at))
-
-// The bits of a float as an IEEE binary32 value, rounded to nearest
-// with ties to even.
-fn narrow32(v: Float) -> Int
-    let raw = float.to_bits(v)
-    let sign = ((raw >>> 63) & 1) << 31
-    let exp = (raw >>> 52) & 2047
-    let frac = raw & 4503599627370495
-    if exp == 2047
-        return sign | (255 << 23) | (if frac != 0 then 1 << 22 else 0)
-    let biased = exp - 1023 + 127
-    if exp == 0 or biased < 0 - 23
-        return sign
-    if biased <= 0
-        return sign | rounded(frac | 4503599627370496, 52 - 23 + 1 - biased)
-    let r = rounded((biased << 52) | frac, 52 - 23)
-    if r >= (255 << 23)
-        return sign | (255 << 23)
-    sign | r
-
-// `x` shifted right by `s` bits, rounded to nearest with ties to even.
-fn rounded(x: Int, s: Int) -> Int
-    let q = x >> s
-    let rest = x & ((1 << s) - 1)
-    let half = 1 << (s - 1)
-    if rest > half or rest == half and (q & 1) == 1
-        return q + 1
-    q
-
-// The binary64 value of binary32 bits.
-fn widen32(raw: Int) -> Float
-    let sign = (raw >> 31) & 1
-    let exp = (raw >> 23) & 255
-    var frac = raw & 8388607
-    let top = sign << 63
-    if exp == 255
-        return float.from_bits(top | (2047 << 52) | (frac << 29))
-    if exp == 0
-        if frac == 0
-            return float.from_bits(top)
-        // A subnormal: shift the fraction up until its leading one is
-        // the implicit bit, counting the shifts off the exponent.
-        var shift = 0
-        for _ in 0..23
-            if (frac & (1 << 23)) == 0
-                frac = frac << 1
-                shift = shift + 1
-        return float.from_bits(top | ((1 - 127 - shift + 1023) << 52) | ((frac & 8388607) << 29))
-    float.from_bits(top | ((exp - 127 + 1023) << 52) | (frac << 29))
 
 // The hybrid encoding of `values`: a run of eight or more equal values
 // is a run-length run, and everything between such runs is bit-packed in

@@ -5,6 +5,13 @@ All notable changes to parquet-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
+## 0.1.1 — 2026-11-29
+
+### Changed
+
+- A `FLOAT` page is written and read with `float.to_bits32` and `float.from_bits32`, and the smaller of two counts is `math.min`.  The private `narrow32`, `rounded`, `widen32` and `min_of` are gone, 55 lines.  No signature of the package changed.
+- The toolchain floor is 0.26.3, the release that has these calls.
+
 ## 0.1.0 — 2026-10-29
 
 The first release with bodies.  Every function declared in 0.0.x is implemented, and every one is checked against pyarrow 26.0.0 in both directions: files pyarrow wrote read back here, and files written here read back in pyarrow, across `UNCOMPRESSED`, `GZIP`, `ZSTD` and `LZ4_RAW`, both data page versions, and the `PLAIN`, dictionary, `DELTA_BINARY_PACKED`, `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`, `BYTE_STREAM_SPLIT` and `RLE` encodings.  The dependencies move to flate-nv `^0.1.1`, zstd-nv `^0.1.0` and lz4-nv `^0.1.0`; flate-nv 0.1.1 is the release that renames its private `Cursor` struct, so the package builds beside `std.bytes.Cursor`.  The package needs Novo 0.21.1 or later.
