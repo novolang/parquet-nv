@@ -1,6 +1,6 @@
 [package]
 name        = "parquet-nv"
-version     = "0.1.1"
+version     = "0.1.2"
 description = "The Apache Parquet file format over arrow-nv: the footer and its thrift-compact subset, row groups, column chunks, pages with every encoding, definition and repetition levels for nested data, statistics, and page compression through the published codecs.  The reader ASKS for byte ranges and the host answers them, so a projection never reads the columns it did not name."
 license     = "Apache-2.0"
 
@@ -59,7 +59,7 @@ flate-nv = "^0.1.1"
 # the one whose window limit has to cross an interface before anything
 # is allocated — which zstd-nv already makes the caller state, so
 # `pqcomp` passes the caller's budget straight through.
-zstd-nv = "^0.1.0"
+zstd-nv = "^0.1.2"
 
 # lz4-nv, FOR THE `LZ4_RAW` PAGE COMPRESSION.
 #

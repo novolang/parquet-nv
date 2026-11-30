@@ -5,6 +5,12 @@ All notable changes to parquet-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
+## 0.1.2 — 2026-11-30
+
+### Fixed
+
+- zstd-nv is taken at 0.1.2 or newer.  Its decoder kept its position behind after a raw or a run-length block, so a later block that matched into those bytes was refused as damaged or copied from the wrong place.  A page compressed by zstd 1.5.7 at its default level is read.
+
 ## 0.1.1 — 2026-11-29
 
 ### Changed
